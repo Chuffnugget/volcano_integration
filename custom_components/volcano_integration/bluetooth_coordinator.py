@@ -316,12 +316,15 @@ class VolcanoBTManager:
         """Release the worker while the caller holds the lifecycle lock."""
         self._requested = False
         self._publish()
-        if self._run_task is not None:
-            self._run_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await self._run_task
+        try:
+            if self._run_task is not None:
+                self._run_task.cancel()
+                # The worker's cancellation is expected. If the caller is also
+                # cancelled, propagate it after the worker has finished closing.
+                await asyncio.gather(self._run_task, return_exceptions=True)
+        finally:
             self._run_task = None
-        self._invalidate()
+            self._invalidate()
 
     async def _run(self) -> None:
         delay = RECONNECT_INTERVAL
@@ -357,13 +360,7 @@ class VolcanoBTManager:
                 except CONNECTION_ERRORS as err:
                     _LOGGER.debug("Volcano %s unavailable: %s", self.bt_address, err)
                 finally:
-                    # Cancellation during disconnect must still release the BLE slot.
-                    cleanup = asyncio.create_task(self._disconnect())
-                    try:
-                        await asyncio.shield(cleanup)
-                    except asyncio.CancelledError:
-                        await cleanup
-                        raise
+                    await self._finish_disconnect()
                 if self._requested:
                     _LOGGER.debug("Retrying Volcano connection in %s seconds", delay)
                     await self._wait_retry(delay)
@@ -501,6 +498,19 @@ class VolcanoBTManager:
             if status.heat or status.pump:
                 self._outputs_notified_off = False
             self._publish(heat_state=status.heat, pump_state=status.pump, raw_status=status.raw)
+
+    async def _finish_disconnect(self) -> None:
+        """Keep the worker alive until its BLE disconnect finishes, even if stopped twice."""
+        cleanup = asyncio.create_task(self._disconnect())
+        cancelled = False
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                cancelled = True
+        cleanup.result()
+        if cancelled:
+            raise asyncio.CancelledError
 
     async def _disconnect(self) -> None:
         async with self._io_lock:

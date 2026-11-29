@@ -654,8 +654,6 @@ class VolcanoHybridCard extends HTMLElement {
 
   _resetActions() {
     this._closeTemperatureEntry();
-    for (const request of this._scriptRequests.values()) clearTimeout(request.timer);
-    this._scriptRequests.clear();
     this._scriptErrors.clear();
     this._brightnessDraft = null;
     this._shutoffDraft = null;
@@ -975,6 +973,16 @@ class VolcanoHybridCard extends HTMLElement {
     const grid = this.shadowRoot.querySelector(".script-grid");
     const selected = this._config.show_script_buttons ? scriptButtons(this._config).filter(item => item.show) : [];
     const ids = new Set(selected.map(item => item.entity));
+    // Script actions belong to HA entities and can outlive a card edit or remount.
+    for (const [entity, request] of this._scriptRequests) {
+      if (request.acknowledged && this._scriptActionConfirmed(entity, request)) {
+        clearTimeout(request.timer);
+        this._scriptRequests.delete(entity);
+      }
+    }
+    for (const entity of this._scriptErrors.keys()) {
+      if (!ids.has(entity)) this._scriptErrors.delete(entity);
+    }
     for (const [id, button] of this._scriptNodes) {
       if (!ids.has(id)) { button.remove(); this._scriptNodes.delete(id); }
     }
@@ -996,10 +1004,6 @@ class VolcanoHybridCard extends HTMLElement {
       const name = state?.attributes.friendly_name || entity;
       const available = state && ["on", "off"].includes(state.state);
       const running = this._scriptRunning(entity);
-      const request = this._scriptRequests.get(entity);
-      if (request?.acknowledged && this._scriptActionConfirmed(entity, request)) {
-        clearTimeout(request.timer); this._scriptRequests.delete(entity);
-      }
       const pending = this._scriptRequests.get(entity);
       const failure = this._scriptErrors.get(entity);
       if (failure && this._scriptActionConfirmed(entity, failure)) this._scriptErrors.delete(entity);
@@ -1142,6 +1146,10 @@ class VolcanoHybridCard extends HTMLElement {
     if (!this._connected() && !selected.length) return;
     const inFlight = [...this._serviceCalls];
     this._resetActions();
+    for (const entity of selected) {
+      clearTimeout(this._scriptRequests.get(entity)?.timer);
+      this._scriptRequests.delete(entity);
+    }
     // Shutdown survives configuration, connection and DOM resets.
     const token = this._stopping = { device, entities: { ...this._entities } };
     this._busy = true; this._busyMessage = "Stopping…"; this._error = "";

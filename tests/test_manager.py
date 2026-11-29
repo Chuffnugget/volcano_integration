@@ -117,6 +117,46 @@ async def test_stop_during_disconnect_still_releases_client(manager, peripheral)
     assert manager._client is None
 
 
+async def test_cancelled_disconnect_finishes_before_reconnect(manager, peripheral, ble):
+    closing, release, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def delayed_close():
+        closing.set()
+        await release.wait()
+        await peripheral.close()
+        closed.set()
+
+    peripheral.disconnect.side_effect = delayed_close
+    peripheral.start_notify.side_effect = BleakError("Subscription failed")
+    await manager.async_user_connect()
+    await asyncio.wait_for(closing.wait(), 1)
+    assert peripheral.is_connected
+
+    disconnect = asyncio.create_task(manager.async_user_disconnect())
+    await drain()
+    try:
+        for _ in range(2):
+            disconnect.cancel()
+            await drain()
+        peripheral.start_notify.side_effect = peripheral.notify
+        reconnect = asyncio.create_task(manager.async_user_connect())
+        await drain()
+        assert not reconnect.done()
+        assert ble.await_count == 1
+        assert peripheral.is_connected
+    finally:
+        release.set()
+        await asyncio.gather(disconnect, return_exceptions=True)
+
+    assert disconnect.cancelled()
+    assert closed.is_set()
+    await reconnect
+    await manager.wait_until_connected(timeout=2)
+    assert manager.connected
+    assert ble.await_count == 2
+    peripheral.disconnect.assert_awaited_once()
+
+
 @pytest.mark.parametrize("error", [BleakError("Lost link"), EOFError("Transport closed")])
 async def test_failed_write_raises_and_clears_stale_readings(manager, peripheral, error):
     await connect_manager(manager)

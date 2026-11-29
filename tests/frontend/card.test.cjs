@@ -1196,6 +1196,46 @@ test("script starts wait for HA state; fast completed scripts are confirmed by l
   assert.equal(await page.evaluate(() => demo.calls.length), 2);
 });
 
+for (const reset of ["colour edit", "remount", "HA reconnect"]) {
+  test(`a pending script start survives ${reset} until HA confirms it`, async () => {
+    await enableScriptButtons();
+    await page.evaluate(() => { demo.pause = true; demo.confirm = false; });
+    const session = scriptButton("script.session");
+    await session.click();
+    const resetCard = () => page.evaluate(kind => {
+      const card = demo.card;
+      if (kind === "colour edit") card.setConfig({ ...card._config, colors: { icons: "#225588" } });
+      if (kind === "remount") {
+        const parent = card.parentNode;
+        card.remove();
+        parent.append(card);
+      }
+      if (kind === "HA reconnect") {
+        demo.hass.connection = { ...demo.hass.connection };
+        card.hass = demo.hass;
+      }
+    }, reset);
+    for (const acknowledged of [false, true]) {
+      if (acknowledged) {
+        await page.evaluate(() => { demo.pause = false; demo.resume(); });
+        await page.waitForFunction(() => demo.card._serviceCalls.size === 0);
+      }
+      await resetCard();
+      await page.waitForFunction(() => !demo.card._loading);
+      assert.equal(await session.isDisabled(), true);
+      assert.equal(await session.locator(".script-state").textContent(), "Starting…");
+      await session.evaluate(button => button.click());
+      assert.equal(await page.evaluate(() => demo.calls.length), 1);
+    }
+    await page.evaluate(() => {
+      demo.hass.states["script.session"].state = "on";
+      demo.card.hass = demo.hass;
+    });
+    assert.equal(await session.isDisabled(), false);
+    assert.equal(await session.locator(".script-state").textContent(), "Running · Stop");
+  });
+}
+
 test("removed scripts and late start failures cannot change a newly configured card", async () => {
   await enableScriptButtons();
   await page.evaluate(() => {
