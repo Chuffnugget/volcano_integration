@@ -1,4 +1,4 @@
-"""Download useful state without Bluetooth addresses, names or serial numbers."""
+"""Diagnostics for a Volcano config entry."""
 
 from dataclasses import asdict
 
@@ -11,8 +11,10 @@ from . import VolcanoConfigEntry
 async def async_get_config_entry_diagnostics(
     hass: HomeAssistant, entry: VolcanoConfigEntry
 ) -> dict:
-    """Use an explicit allowlist rather than exporting configuration or BLE objects."""
-    manager = entry.runtime_data
+    """Redact the serial number and return only entry details when unloaded."""
+    manager = getattr(entry, "runtime_data", None)
+    if manager is None:
+        return {"config_version": entry.version, "entry_state": entry.state.value}
     return {
         "config_version": entry.version,
         "connected": manager.connected,

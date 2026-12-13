@@ -1,4 +1,4 @@
-# Storz & Bickel Volcano Hybrid Integration for Home Assistant
+# Storz & Bickel Volcano Hybrid for Home Assistant
 
 [![HACS](https://img.shields.io/badge/HACS-Default-orange.svg)](https://github.com/hacs/default/blob/master/integration)
 [![Release downloads](https://img.shields.io/github/downloads/chuffnugget/volcano_integration/total?label=release%20downloads)](https://github.com/Chuffnugget/volcano_integration/releases)
@@ -8,295 +8,126 @@
 [![License](https://img.shields.io/github/license/Chuffnugget/volcano_integration)](https://github.com/Chuffnugget/volcano_integration/blob/master/LICENSE)
 [![PayPal.Me](https://img.shields.io/badge/PayPal.Me-chuffnugget-00457C?logo=paypal)](https://www.paypal.me/chuffnugget)
 
-<a href="https://coff.ee/chuffnugget" target="_blank">
-  <img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me A Coffee" height="40" />
-</a>
+Control the temperature, heater and air pump over Bluetooth. Home Assistant
+runs your [workflows](#workflows), so you can close the app on your phone.
 
-Control a Volcano Hybrid over Bluetooth from Home Assistant. Set the temperature,
-switch the heater and air pump, and run workflows as Home Assistant scripts.
-Home Assistant keeps the Bluetooth connection open, so a workflow can continue
-after you close the app on your phone.
+<img src="images/volcano-hybrid-card.png" alt="Volcano Hybrid card showing 180 °C with heat and air on" width="420">
 
-## What's new in v4.0.3
-
-- Hold − or + to adjust the temperature, with configurable acceleration. The card
-  batches device writes and updates the digits in place to reduce lag.
-- Optional brightness, auto-shutoff, vibration and Stop all controls, configurable
-  through the card editor or YAML.
-- Script buttons with start/stop controls, running status, ordering and individual
-  visibility. Stop all cancels selected scripts and automation runs before turning
-  off heat and air. Automations stay enabled.
-- Tap the target to enter a temperature, or use named preset buttons. Both follow
-  the Volcano's °C or °F setting. Extra controls can start collapsed.
-- Fixed cold-temperature readings causing repeated Bluetooth disconnections.
-- Fixed auto-shutoff rounding when HA displays another time unit, and kept Stop all
-  protected against conflicting commands while the card is edited or reloaded.
-
-## What's new in v4.0.1
-
-<img src="images/volcano-hybrid-card.png" alt="Volcano Hybrid dashboard card" width="420">
-
-### Dashboard card and device settings
-
-- Added a dashboard card based on the Hybrid's control panel. It shows the current
-  and target temperatures, with buttons to adjust the temperature and turn the heat
-  and air on or off. It follows the Volcano's °C or °F setting, fits on mobile and
-  supports keyboard input. Each press of + or − changes the target by one degree.
-- Add it from **Edit dashboard → Add card → Volcano Hybrid**, then select your
-  device. That's all the setup it needs. The integration adds the resource for you,
-  including on YAML dashboards.
-- The card works with renamed entities and multiple Volcanos. It shows dashes for
-  missing readings, disables controls that aren't available, and tells you if a
-  command fails or isn't confirmed. Heat and air stay in sync with the device.
-- Added a vibration switch to the device page. It changes only the vibration
-  setting, then reads it back to check that the change took effect.
-- Added **Temperature unit** under Configuration on the device page. It changes
-  the setting on the Volcano itself. Changes made on the Volcano update HA too.
-  The selector waits for delayed updates and is unavailable when the firmware
-  has no unit register. Before any unit has been reported, an acknowledged setting
-  is accepted after ten seconds without an update, so choosing the existing unit
-  doesn't fail.
-- Temperature controls fall back to whole °C when the firmware hasn't reported
-  its display unit. The card explains the fallback and switches when the device
-  reports a unit. Polling no longer clears a unit received by notification.
-- All card colours can be changed in the card editor. Leave them as they are for
-  the original appearance, or use **Reset colours** to restore it.
-
-### Bluetooth
-
-- Connections and discovery now go through Home Assistant's Bluetooth system.
-  This allows local adapters and active ESPHome Bluetooth proxies to be used.
-  Each reconnect checks for an available adapter or proxy again.
-- You can enter the Bluetooth address manually if the Volcano isn't found during
-  setup. Duplicate addresses are rejected, regardless of capitalisation.
-- Switched to `bleak-retry-connector` and fixed the warning spam when a Volcano is
-  unplugged or out of range. Retries start at five seconds and double up to five
-  minutes. Expected connection failures go in the debug log.
-- Fixed connections getting stuck on **Connecting** when the Bluetooth service
-  cache is incomplete, including after changing the device's temperature unit.
-  The integration clears that cache and discovers the services again.
-- Disconnect turns off heat and air before closing Bluetooth. It also cancels
-  pending connections and retries. The power button on the card does the same.
-- Shutdown confirmation supports firmware that reports heat and air through
-  notifications only. If both were already confirmed off on this connection,
-  no repeat notification is needed. An ON command invalidates that confirmation.
-- If that firmware has never reported heat or air status, Disconnect waits ten
-  seconds, then releases Bluetooth only if both OFF commands were acknowledged.
-  A Home Assistant notification asks you to check the device. Failed writes or a
-  reported ON or invalid status still leave the connection open with an error.
-- A dropped connection clears the old readings and starts reconnecting, unless
-  you've asked it to disconnect.
-- Connect waits for the initial readings and status updates to be set up before
-  the next action runs. The timeout is now 180 seconds by default, adjustable
-  from 1 to 900 seconds.
-
-### Actions and readings
-
-- Added `device_id` to all actions so scripts can control a specific Volcano.
-  You can leave it out if you only have one. With multiple Volcanos, you must pick
-  one. An invalid selection returns an error.
-- Failed commands now stop the script with an error. Previously, a failed write
-  or a disconnected device could leave the script running through the next steps.
-  Connection and temperature timeouts also return errors.
-- Fixed temperature waits completing from old readings. They now need a new
-  reading from the same connection. Changing the target or disconnecting cancels
-  the wait, and invalid readings can't complete it.
-- Setting the temperature through an action now updates the number control and
-  card too. Changes made on the Volcano are read back about every five seconds.
-- Temperature controls use whole degrees in the Volcano's selected unit. The card
-  shows the same unit as the device, regardless of HA's display preferences.
-  Existing `set_temperature` actions still take Celsius. Temperature waits use
-  the full reading so they don't finish early.
-- Fixed the pump sometimes showing ON when it was off. Heat and pump status now
-  use the correct flags from the device. Status is read when connecting, and an
-  older reading can no longer overwrite a newer update.
-- Auto-shutoff now uses the same 30–360 minute range in both the action and the
-  number control, with one-minute steps.
-- Brightness, shutoff, vibration and running time now refresh about once a minute
-  while connected. Brightness reads both bytes of the device value; incomplete or
-  invalid readings show as unknown.
-- Updated the stop-script example to cancel workflows before turning off the
-  heater and pump. It still tries to turn off the pump if the heater command fails.
-
-### Other fixes and changes
-
-- Actions now respect Home Assistant user permissions, just like the device's
-  buttons and number controls. Read-only users can't send commands.
-- Reloading or removing the integration, failed setup and HA shutdown now stop
-  the connection tasks and release Bluetooth. Multiple connection tasks can no
-  longer start for the same device, reads and writes take turns, and messages
-  arriving from an old connection are ignored.
-- Entities now share their readings instead of each handling updates separately.
-  The device page shows the Volcano's firmware version. Firmware details are
-  updated when read, rather than every time a sensor changes. Fixed deprecated
-  firmware and device-configuration lookups on newer HA versions, while keeping
-  support for older versions.
-- Added **Download diagnostics**. The report leaves out the Bluetooth address
-  and device name and hides the serial number. The Bluetooth status sensor also
-  has a `connection_requested` attribute to show whether retries are still running.
-- If the card fails to load, the device entities and actions still work. Removing
-  the last Volcano removes the card resource; adding one again restores it.
-- Home Assistant now supplies the Bluetooth libraries, so the integration no
-  longer installs its own version of Bleak. Requires HA 2024.11 or newer.
-- Releases include a ZIP for HACS download counts. Fixed the README badge,
-  which shows the total downloads across release assets. Release testing and
-  packaging run without write access; only the separate ZIP upload job can
-  write to the repository.
-- Added Python tests for the minimum and current HA test environments, browser
-  tests for the card, linting and packaging checks. These run in CI and again
-  before a release ZIP is uploaded. The release tag must match the manifest
-  version. Coverage includes Bluetooth recovery, firmware differences and the
-  Home Assistant device registry. Hassfest checks are still included.
+[Installation](#installation) · [Dashboard card](#hybrid-dashboard-card) · [Controls](#controls) · [Actions](#actions) · [Workflows](#workflows) · [Troubleshooting](#troubleshooting)
 
 ## Installation
 
-Requires Home Assistant **2024.11 or newer** and a supported Bluetooth adapter or
-an [ESPHome Bluetooth proxy](https://esphome.io/components/bluetooth_proxy/) with
-active connections enabled. The adapter or proxy must be in range of the Volcano.
-A connected Volcano uses one proxy connection slot.
+You’ll need Home Assistant 2024.11 or newer and either a local Bluetooth adapter
+or an [ESPHome Bluetooth proxy](https://esphome.io/components/bluetooth_proxy/)
+with active connections enabled. Each connected Volcano uses one proxy slot.
 
-1. Find **Volcano Integration** in HACS and install it.
-2. Restart Home Assistant.
-3. Go to **Settings → Devices & services → Add integration → Volcano Integration**.
-   Select your Volcano, or enter its Bluetooth address if it isn't discovered.
+1. Install **Volcano Integration** in HACS and restart Home Assistant.
+2. Go to **Settings → Devices & services → Add integration → Volcano Integration**.
+3. Choose your Volcano or enter its Bluetooth address. On the device page, press **Connect**.
 
 [![Open this repository in HACS](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=chuffnugget&repository=volcano_integration&category=integration)
 
-For manual installation, copy `custom_components/volcano_integration` from this
-repository into `/config/custom_components/`, then follow steps 2 and 3.
+For a manual install, copy `custom_components/volcano_integration` to
+`/config/custom_components/`, restart Home Assistant and follow steps 2 and 3.
 
-## Controls
+## Hybrid dashboard card
 
-![Volcano device page in Home Assistant](https://github.com/user-attachments/assets/760427f6-65d0-484c-b7c7-76dfc21e16e4)
+Go to **Edit dashboard → Add card → Volcano Hybrid** and select your device.
+The integration registers the card automatically, including on YAML dashboards.
+You can rename the Volcano’s entities and use a separate card for each device.
 
-On the device page:
+The top reading is the current temperature. Tap the lower reading to enter a
+target, or hold **−** or **+** to adjust it. Each step is one degree in the
+Volcano’s own unit. To switch between °C and °F, change **Temperature unit**
+on the device page or on the Volcano itself.
 
-| Control or reading | Details |
-| --- | --- |
-| Target temperature | 40–230 °C / 104–446 °F, rounded to a whole degree in the device's unit |
-| Temperature unit | Configuration selector; changes °C / °F on the Volcano itself |
-| Heater and air pump | On/off buttons and status sensors |
-| Display brightness | 0–100% |
-| Auto-shutoff | 30–360 minutes |
-| Vibration | Configuration switch |
-| Bluetooth | Connect/disconnect buttons and connection status |
-| Device information | Current temperature, firmware versions, serial number and operating time |
+**HEAT** and **AIR** toggle the heater and pump. The Bluetooth symbol lights up
+when Home Assistant is connected. **Power** connects, cancels a connection
+attempt or turns off both outputs before disconnecting.
 
-Press **Connect** to connect to the Volcano. If it isn't available, the integration
-keeps trying, leaving more time between attempts. **Disconnect** stops the retries
-or, if connected, turns off the heater and pump before disconnecting. If they're
-already confirmed off on this connection, no new status notification is needed.
-If the firmware only sends status when it changes and has sent none since connecting,
-Disconnect waits up to ten seconds, then closes Bluetooth if both OFF commands were
-acknowledged. A Home Assistant notification asks you to check heat and air on the device.
-Otherwise, failed commands or unconfirmed shutdown leave the connection open with an
-error so you can retry. If Bluetooth has already dropped, check the physical controls:
-Home Assistant can't turn them off without a connection.
+<details>
+<summary>Display symbols, keyboard controls and holding − or +</summary>
 
-The target temperature control rounds to a whole degree in the Volcano's display
-unit. If HA shows °C while the Volcano uses °F, setting 177 °C sends 351 °F
-(177.2 °C). The `set_temperature` action always rounds to whole °C.
+The symbols down the left are Bluetooth, power, air and heat. Bluetooth and
+power light up together when Home Assistant connects. The air and heat symbols
+follow the pump and heater. The target dims when the heater is off.
 
-If the firmware can't report its display unit, or only reports it when it changes,
-the temperature controls use whole °C until a unit arrives. The card shows
-"Device unit not reported; using °C." It switches to the device's unit as soon as
-the device reports it. If you select a unit before the device has reported one,
-an acknowledged change is accepted after ten seconds without a notification. Later
-updates from the device take precedence. The selector is unavailable on firmware
-without a unit register.
+- **Enter a target.** Tap the lower reading, enter a whole number and choose
+  **Set temperature**. **Cancel** or Escape keeps the previous target.
+- **Hold − or +.** The first step happens straight away. Repeats start after
+  0.4 seconds. The card shows your selection as you hold the button and groups
+  changes into fewer Bluetooth writes. If you switch units, rename the target
+  entity or lose the connection, release the button and press again to continue.
+- **Check the result.** Dashes mean a reading is missing. The message below
+  the panel tells you if a command failed or the Volcano didn’t confirm it.
 
-### Hybrid dashboard card
+</details>
 
-<img src="images/volcano-hybrid-card.png" alt="Volcano Hybrid dashboard card" width="600">
+### Card settings
 
-Edit your dashboard, choose **Add card → Volcano Hybrid**, and select your device.
-The card is included. You don't need to install anything else or add a resource.
+In the card editor, **Temperature button acceleration** defaults to 100%.
+Set it to 0% for a steady pace or up to 300% to reach full speed sooner.
+You can change the panel, display, button and status colours individually.
+**Reset colours** restores the originals.
 
-- **− / +** lowers or raises the target by 1 °C or 1 °F, matching the Volcano. Hold either button to
-  keep adjusting, or tap repeatedly. The selected target appears immediately;
-  the status message stays visible until the device confirms it.
-- **Tap the target temperature** to type a whole-degree value, then choose
-  **Set temperature**. The entry uses the Volcano's unit and full supported
-  range: 40–230 °C or 104–446 °F. Cancel or Escape leaves it unchanged.
-- **HEAT / AIR** turns the heater or pump on and off. The button lights up when on.
-- **Power** connects to the Volcano. When connected, it turns off heat and air
-  before disconnecting. Tap it while connecting to cancel.
+The extra controls are hidden by default. Turn on the ones you want below the
+display. **Collapse extra controls** folds them away until you tap the heading.
 
-The card uses the Volcano's own °C / °F setting. Change **Temperature unit** under
-Configuration on its device page, or use the physical controls. HA's temperature
-preferences don't change what the card displays.
+- **Presets** from 170 to 230 °C in 5 °C steps (338 to 446 °F in 9 °F steps).
+  Pick the ones you use and give them names if you like.
+- **Brightness** with − and + buttons. Drag the slider to preview a value
+  and release it to send the change.
+- **Auto shutoff** to edit the delay. If Home Assistant displays hours, the
+  card also shows the value in minutes.
+- **Vibration** to turn the Volcano’s vibration on or off.
+- **Script buttons** to start or stop individual scripts.
+- **Stop all** to stop selected scripts and automations, turn off heat and air,
+  and leave Bluetooth connected.
 
-The symbols down the left are Bluetooth, power, air and heat. Bluetooth appears
-when Home Assistant is connected. Air and heat appear when they're on.
+### Scripts and Stop all
 
-Current temperature is at the top, target temperature underneath. Both show whole
-degrees. The target display dims when heat is off. If there's no reading, you'll
-see dashes. Errors appear below the panel.
+Choose **Related scripts and automations** in the card editor. Turn on
+**Show script buttons** to give each script a button. Use the arrows to
+reorder buttons and the checkboxes to hide them. **Select all** shows or
+hides the whole list. The **Extra controls** heading counts running scripts
+even when their buttons are hidden.
 
-Open the card editor to change the panel, display, button and status colours.
-Each colour has its own picker. **Reset colours** restores the original appearance.
+While a script is running, its button changes to **Stop**. This cancels that
+script’s current and queued runs and leaves the heater and pump as they are.
 
-The editor also has a **Temperature button acceleration** setting, defaulting to
-**100%**. Holding − or + starts repeating after 0.4 seconds, then speeds up as you
-keep holding. Higher percentages reach the fastest rate sooner; **0%** keeps a
-steady rate. The range is 0–300%. Every step is still one device degree, and
-pending changes are combined so a long hold doesn't queue dozens of Bluetooth writes.
+**Stop all** cancels the selected runs, including hidden scripts, then turns
+off heat and air. Automations in the list have no buttons of their own.
+They stay enabled and can run again on their next trigger.
+With an empty list, **Stop all** just turns off heat and air.
 
-You can enable any of these below the panel. They're hidden by default:
+You can start a script while disconnected if it includes a Connect action.
+For scripts that need inputs, make a wrapper script that supplies them.
 
-- **Temperature presets:** buttons from 170 to 230 °C in 5 °C steps. With the
-  Volcano in Fahrenheit, those same temperatures show as 338–446 °F in 9 °F
-  steps. Choose which buttons appear and give them optional names in the editor.
-- **Brightness:** a display-brightness slider with − / + buttons. Dragging the
-  slider sends the new value when you release it.
-- **Auto shutoff:** edit the delay using the number field.
-- **Vibration:** turn it on or off.
-- **Script buttons:** run your Volcano scripts and see which are running.
-- **Stop all:** stop heat and air while leaving Bluetooth connected. It also
-  cancels any temperature adjustments queued by this card.
+<details>
+<summary>YAML examples for the card, presets and script buttons</summary>
 
-For **Stop all**, select as many scripts and automations as you like in the
-editor. It cancels their current runs and queued actions, then turns off heat
-and air. Scripts can be started again, and automations keep their existing
-enabled state and triggers. A new trigger can start an automation again after
-you press Stop all. If an action fails, the card still tries the others and
-shows the error.
-
-Turn on **Show script buttons** to add buttons for the scripts in that same
-**Related scripts and automations** list. All its scripts are shown initially.
-Use the checkboxes to hide individual buttons, **Select all** to show or hide
-them together, and the up/down arrows to arrange them. These settings only
-change the buttons; hidden scripts are still included in Stop all. Automations
-in the list are Stop all targets and don't get run buttons.
-
-Buttons use the scripts' names from Home Assistant and show **Running** while
-active. A running script’s button becomes **Stop**, cancelling just that script's current and
-queued runs. This does not turn off heat or air that the script has already
-switched on; **Stop all** does that. Buttons work while Bluetooth is disconnected, so a script can include its own Connect action.
-They start scripts without inputs; scripts needing inputs should have a separate
-wrapper script that supplies them.
-
-Turn on **Collapse extra controls** to start with the extra controls folded
-away. Tap the heading to open or close them. It shows how many related scripts
-are running, and ordinary state updates don't close it. The main panel and
-status message stay visible.
-
-Presets are always stored in Celsius, independent of Home Assistant's display
-unit. For example, the 185 °C preset displays and sends 365 °F when the Volcano
-uses Fahrenheit. The Hybrid's maximum is 230 °C / 446 °F. The main − / + buttons
-still adjust by one degree in the Volcano's unit.
-
-The extra controls find their entities from the selected Volcano. If an entity
-is disabled or unavailable, its control is disabled too.
-
-For YAML dashboards:
+Copy the device ID from the end of the URL on your Volcano’s device page.
+This is all you need for the standard panel.
 
 ```yaml
 type: custom:volcano-hybrid-card
 device: YOUR_HOME_ASSISTANT_DEVICE_ID
 ```
 
-All editor settings also work in YAML. For example, to show every extra control:
+This card adds just two presets. Enter them in Celsius even if your Volcano
+uses Fahrenheit. In that case the buttons show 365 °F and 383 °F.
+
+```yaml
+type: custom:volcano-hybrid-card
+device: YOUR_HOME_ASSISTANT_DEVICE_ID
+show_temperature_presets: true
+temperature_presets:
+  - temperature: 185
+  - temperature: 195
+```
+
+This example enables every extra control, puts Cooldown first and hides the
+Cleanup button. **Stop all** still includes Cleanup and the timer automation.
 
 ```yaml
 type: custom:volcano-hybrid-card
@@ -311,65 +142,129 @@ show_temperature_presets: true
 collapse_extras: false
 stop_all_entities:
   - script.volcano_session
-  - automation.volcano_timer
-```
-
-Replace the example script and automation IDs with yours, or leave out
-`stop_all_entities` to stop only heat and air.
-
-For a custom button order or hidden buttons, add `script_buttons`. Only scripts
-in `stop_all_entities` appear. Scripts without an entry here are shown after the
-listed buttons, in their original order. `show` defaults to `true`:
-
-```yaml
-stop_all_entities:
-  - script.volcano_session
   - script.volcano_cooldown
   - script.volcano_cleanup
-show_script_buttons: true
+  - automation.volcano_timer
 script_buttons:
   - entity: script.volcano_cooldown
   - entity: script.volcano_session
   - entity: script.volcano_cleanup
     show: false
-```
-
-To choose presets in YAML, list Celsius temperatures from 170 to 230 in steps
-of 5. They appear in the listed order; `name` is optional and `show` defaults to
-`true`. Omit `temperature_presets` for all 13 buttons, or use `[]` for none:
-
-```yaml
-show_temperature_presets: true
 temperature_presets:
   - temperature: 180
     name: Start
   - temperature: 195
     name: Finish
+colors:
+  current_temperature: "#ff850c"
+  target_temperature: "#f4f5f0"
 ```
 
-Renamed entities and multiple Volcanos are supported.
+Replace the example IDs with yours. All `show_` options and `collapse_extras`
+default to `false`. Use a whole number from 0 to 300 for `temperature_acceleration`.
 
-Removing your last Volcano also removes the card resource. Deleting just the
-resource is temporary: the integration adds it back when it next loads.
+- **Scripts.** Only scripts in `stop_all_entities` can have buttons. Use
+  `script_buttons` to put them in order. Any you leave out appear afterwards
+  in their original order. Use `show: false` to hide one.
+- **Presets.** With `show_temperature_presets: true`, omit `temperature_presets`
+  for all 13 buttons or use `[]` for none. If you supply a list, the card shows
+  only those temperatures, in that order. Each temperature can appear once,
+  with an optional `name` of up to 60 characters. Use `show: false` to hide a
+  preset without losing its name.
+
+</details>
+
+<details>
+<summary>YAML colour settings</summary>
+
+Use `colors` in YAML. Quote each six-digit hex value so YAML keeps the `#`.
+You can override just the colours you want. For example, add this to the
+standard panel to change the current temperature, active buttons and errors.
+
+```yaml
+colors:
+  current_temperature: "#ff9a32"
+  active_border: "#ff9a32"
+  active_text: "#ffca96"
+  status_error: "#ff9999"
+```
+
+| Area | Keys |
+| --- | --- |
+| Panel | `panel_top`, `panel_bottom`, `card_background`, `card_border`, `shadow` |
+| Screen | `screen_top`, `screen_bottom`, `screen_bezel`, `screen_border` |
+| Readings | `current_temperature`, `target_temperature`, `icons`, `icon_glow` |
+| Buttons | `button_background`, `button_border`, `button_text`, `button_symbols` |
+| Active buttons | `active_background`, `active_border`, `active_text` |
+| Disconnected buttons | `offline_border`, `offline_text` |
+| Pointer and keyboard | `hover`, `pressed`, `focus` |
+| Messages | `status_background`, `status_text`, `status_error` |
+
+</details>
+
+## Controls
+
+Open the Volcano’s device page in **Settings → Devices & services**.
+Press **Connect** to get the first readings. After a Home Assistant restart,
+press **Connect** again or let a script connect for you.
+
+<details>
+<summary>Device controls, readings and supported ranges</summary>
+
+| Control or reading | What it does |
+| --- | --- |
+| Current temperature | Shows the latest reading. Below 40 °C (104 °F) the Volcano may report no value. |
+| Heater temperature setpoint | 40–230 °C or 104–446 °F. The Volcano uses whole degrees in its display unit. |
+| Temperature unit | Changes °C or °F on the Volcano itself. |
+| Heat and air | Separate on/off buttons and status sensors for the heater and pump. |
+| Display brightness | 0–100% on the Volcano’s screen. |
+| Auto shutoff | 30–360 minutes in one-minute steps. |
+| Vibration | On/off switch under **Configuration**. |
+| Bluetooth | Connect and disconnect buttons, connection status and the `connection_requested` attribute. |
+| Device information | Firmware versions, serial number and operating time. |
+
+The card finds these controls from the selected device. If you disable an
+entity, its control on the card may be unavailable.
+
+</details>
+
+<details>
+<summary>Device page screenshot</summary>
+
+![Volcano device page in Home Assistant](https://github.com/user-attachments/assets/760427f6-65d0-484c-b7c7-76dfc21e16e4)
+
+</details>
+
+The temperature control rounds to a whole degree on the Volcano’s display.
+For example, if Home Assistant uses °C and the Volcano uses °F, setting 177 °C
+gives you 351 °F. The `set_temperature` action always takes Celsius.
+
+**Disconnect** stops retries. If connected, it turns off heat and air first.
+If the shutdown fails and Bluetooth is still available, you can retry.
+If you want both off, use **Stop all** or **Disconnect** before reloading.
+An integration reload on its own won’t stop a running heater or pump.
+
+> If Home Assistant can’t confirm shutdown, check the heater and pump on the
+> Volcano. When Bluetooth drops, use the physical controls.
 
 ## Actions
 
-Prefix each action below with `volcano_integration.`. If you have more than one
-Volcano, use `device_id` to choose which one. You can leave it out if you only
-have one.
+Prefix each action with `volcano_integration.`. With one Volcano you can omit
+`device_id`. With several, choose one on each device action in the script.
+Home Assistant checks your permission to control the matching entity and any
+scripts or automations you ask it to stop.
 
-| Action | Parameters |
+| Action | Options |
 | --- | --- |
-| `connect` | `wait_until_connected`: defaults to `true`. `timeout`: 1–900 seconds, default 180. |
-| `disconnect` | — |
-| `heat_on` / `heat_off` | — |
-| `pump_on` / `pump_off` | — |
-| `set_temperature` | `temperature`: 40–230 °C. `wait_until_reached`: defaults to `true`. |
-| `set_led_brightness` | `brightness`: 0–100%. |
-| `set_auto_shutoff_setting` | `minutes`: 30–360. |
-| `stop_automation_runs` | Required `entity_id`: one automation or a list. Cancels current runs without changing their enabled state; does not use `device_id`. |
-
-For example:
+| `connect` | Waits up to 180 seconds for the first readings. Set `timeout` to 1–900 seconds or `wait_until_connected: false` to continue immediately. |
+| `disconnect` | Turn off heat and air, then disconnect. |
+| `heat_on` / `heat_off` | Switch the heater on or off. |
+| `pump_on` / `pump_off` | Switch the pump on or off. |
+| `set_temperature` | `temperature` from 40 to 230 °C, rounded to a whole degree. `wait_until_reached` defaults to `true`. |
+| `set_led_brightness` | `brightness` from 0 to 100%. |
+| `set_auto_shutoff_setting` | `minutes` from 30 to 360. |
+| `stop_all` | Optional `entity_id` list of scripts and automations. Also turns off heat and air. |
+| `stop_automation_runs` | Requires `entity_id` of one or more automations. Cancels current and queued runs, leaves automations enabled and takes no `device_id`. |
 
 ```yaml
 action: volcano_integration.set_temperature
@@ -379,161 +274,208 @@ data:
   wait_until_reached: true
 ```
 
-The `set_temperature` action always takes Celsius and rounds to a whole °C,
-so existing scripts keep working. With `wait_until_reached`, it waits for a new reading
-at or above the target. It stops with an error if the target changes, the Volcano
-disconnects or five minutes pass without reaching it. It won't wait for cooling.
-
-The Connect timeout includes initial device readings. If it expires, the action
-fails but connection retries continue. Use Disconnect to cancel them.
+The wait ends on a fresh reading at or above the target. It won’t wait for
+cooling. The action fails if the target changes, Bluetooth disconnects or five
+minutes pass. Where the device supports it, Home Assistant checks the target
+again before continuing.
 
 ## Workflows
 
-This example heats from 170 °C to 200 °C in 5 °C steps and runs the pump for five
-seconds at each step. It assumes one configured Volcano; add `device_id` to each
-integration action if you have more than one.
+This script starts at 170 °C and runs the pump for five seconds at each
+5 °C step up to 200 °C. The final **Stop all** also runs if a device action
+in the session fails. Add this script to **Related scripts and automations**
+if you want the card’s **Stop all** button to cancel it mid-session.
 
 ```yaml
 alias: Volcano Workflow 1
+mode: single
 sequence:
-  - action: volcano_integration.connect
-    data:
-      wait_until_connected: true
-  - action: volcano_integration.heat_on
-    data: {}
-  - action: volcano_integration.set_temperature
-    data:
-      temperature: 170
-      wait_until_reached: true
-  - action: volcano_integration.pump_on
-    data: {}
-  - delay:
-      seconds: 5
-  - action: volcano_integration.pump_off
-    data: {}
-  - action: volcano_integration.set_temperature
-    data:
-      temperature: 175
-      wait_until_reached: true
-  - action: volcano_integration.pump_on
-    data: {}
-  - delay:
-      seconds: 5
-  - action: volcano_integration.pump_off
-    data: {}
-  - action: volcano_integration.set_temperature
-    data:
-      temperature: 180
-      wait_until_reached: true
-  - action: volcano_integration.pump_on
-    data: {}
-  - delay:
-      seconds: 5
-  - action: volcano_integration.pump_off
-    data: {}
-  - action: volcano_integration.set_temperature
-    data:
-      temperature: 185
-      wait_until_reached: true
-  - action: volcano_integration.pump_on
-    data: {}
-  - delay:
-      seconds: 5
-  - action: volcano_integration.pump_off
-    data: {}
-  - action: volcano_integration.set_temperature
-    data:
-      temperature: 190
-      wait_until_reached: true
-  - action: volcano_integration.pump_on
-    data: {}
-  - delay:
-      hours: 0
-      minutes: 0
-      seconds: 5
-      milliseconds: 0
-  - action: volcano_integration.pump_off
-    data: {}
-  - action: volcano_integration.set_temperature
-    data:
-      temperature: 195
-      wait_until_reached: true
-  - action: volcano_integration.pump_on
-    data: {}
-  - delay:
-      seconds: 5
-  - action: volcano_integration.pump_off
-    data: {}
-  - action: volcano_integration.set_temperature
-    data:
-      temperature: 200
-      wait_until_reached: true
-  - action: volcano_integration.pump_on
-    data: {}
-  - delay:
-      seconds: 5
-  - action: volcano_integration.pump_off
-    data: {}
-  - action: volcano_integration.heat_off
-    data: {}
-description: "A full workflow from 170C to 200C, with 5 second pumps between every 5C."
-mode: restart
+  - alias: Run the session
+    continue_on_error: true
+    sequence:
+      - action: volcano_integration.connect
+      - action: volcano_integration.set_temperature
+        data:
+          temperature: 170
+          wait_until_reached: false
+      - action: volcano_integration.heat_on
+      - repeat:
+          for_each: [170, 175, 180, 185, 190, 195, 200]
+          sequence:
+            - action: volcano_integration.set_temperature
+              data:
+                temperature: "{{ repeat.item }}"
+                wait_until_reached: true
+            - action: volcano_integration.pump_on
+            - delay:
+                seconds: 5
+            - action: volcano_integration.pump_off
+  - action: volcano_integration.stop_all
 ```
 
-To stop a workflow, cancel the script before sending the off commands. Add all
-your Volcano workflow scripts to the list below. `continue_on_error` allows the
-pump-off action to run even if the heater-off action fails.
+To end that session from another script, use its actual entity ID. The
+`stop_all` action only cancels the runs you list in `entity_id`. The card’s
+list applies only when you press **Stop all** on that card.
 
 ```yaml
-alias: Volcano Stop All Scripts
+alias: Stop Volcano session
+mode: restart
 sequence:
-  - action: script.turn_off
-    target:
+  - action: volcano_integration.stop_all
+    data:
       entity_id:
         - script.volcano_workflow_1
-  - action: volcano_integration.heat_off
-    continue_on_error: true
-  - action: volcano_integration.pump_off
-description: "Stops all Volcano scripts and turns off the heat/pump."
-mode: restart
 ```
 
-Do not leave the Volcano running unattended. If Bluetooth is unavailable, use
-the physical controls to turn off the heater and pump.
+Don’t leave the Volcano running unattended.
 
 ## Troubleshooting
 
-- **Can't connect:** check that Home Assistant recognizes your adapter or proxy,
-  the Volcano is in range, and an active proxy connection slot is available.
-- **Card missing after an update:** restart Home Assistant and refresh the browser
-  or Companion app. Check the logs for card registration errors.
-- **Unexpected readings:** temperature updates about once a second; the target
-  and device unit refresh about every five polls. Unit changes also use device
-  notifications when available. Other settings and operating-time counters
-  refresh about once a minute while connected.
-- **Current temperature unknown:** the Volcano doesn't report a temperature below
-  40 °C (104 °F), so it shows as unknown and the card shows dashes. Bluetooth stays
-  connected, so you can still turn the heat on from Home Assistant.
+- **Can’t connect?** Check Bluetooth on the Volcano, the adapter or proxy’s
+  range and free connection slots. Retries start at five seconds and double
+  up to five minutes. They continue after a Connect timeout.
+- **Card missing?** Restart Home Assistant and refresh the dashboard. If you
+  still see the old editor, hard-refresh the browser or clear the Companion
+  app’s frontend cache. Check the logs for card registration errors. Removing
+  the last Volcano removes the resource. If you only delete the resource,
+  the integration adds it back the next time it loads.
+- **Dashes below 40 °C?** The Volcano doesn’t report a temperature below
+  40 °C (104 °F). You can still turn the heater on.
+- **HEAT or AIR greyed out?** Check that the corresponding On button and
+  status sensor are enabled on the device page. Home Assistant only lets
+  you start the heater or pump if it can also send the matching Off command.
+  Reconnect to refresh the Bluetooth controls.
+- **Unexpected unit?** If the Volcano doesn’t report its display unit, the
+  card uses °C. If you switch units and the Volcano doesn’t confirm the
+  change, temperature controls wait for a fresh unit reading.
+- **Stop all reports a slow script?** Home Assistant waits up to one second
+  for automations and another for scripts before sending both OFF commands.
+  Check any runs named in the warning and both outputs on the device.
 
-For connection problems, enable debug logging for
-`custom_components.volcano_integration`. The integration's **Download diagnostics**
-option excludes the Bluetooth address and device name and redacts the serial number.
-Include your Home Assistant version and adapter/proxy details in a
-[bug report](https://github.com/Chuffnugget/volcano_integration/issues).
+<details>
+<summary>Bluetooth proxies, connection status and retries</summary>
+
+Home Assistant chooses a nearby adapter or active proxy each time it connects.
+Select the Volcano during setup. There’s no separate proxy to pick in the
+Volcano integration. If discovery misses the device, enter its Bluetooth
+address manually. The adapter or proxy still needs to be in range.
+
+Check **Volcano Bluetooth Status** on the device page.
+
+| Status | What’s happening |
+| --- | --- |
+| `CONNECTING` | Home Assistant is opening the connection or fetching the first readings. |
+| `CONNECTED` | The Bluetooth link is ready for commands. |
+| `DISCONNECTED` | Check `connection_requested`. If it’s `true`, Home Assistant is still trying. If it’s `false`, press **Connect** to start. |
+
+After a dropped connection, the integration clears the old readings and
+retries. Press **Connect** to skip the delay or **Disconnect** to cancel.
+If the adapter returns an incomplete list of Bluetooth services, the
+integration clears the cached list and requests a fresh one on the next try.
+
+</details>
+
+<details>
+<summary>Firmware differences, temperature units and update times</summary>
+
+Some firmware can report a setting without letting Home Assistant change it.
+The corresponding control stays unavailable. The vibration switch needs
+both read and write access so it can check the result.
+
+If the Volcano only reports its unit when it changes, the card uses °C
+until the first report. If you select a unit before that first report and
+the Volcano acknowledges the command, Home Assistant can accept the choice
+after ten seconds without an update. A later report from the Volcano takes
+precedence. If the firmware has no unit setting, the selector is unavailable.
+
+Temperature updates about once a second. The target and display unit refresh
+every five polls, and other settings and operating time about once a minute.
+The Volcano can also send changes as they happen.
+
+</details>
+
+<details>
+<summary>What happens if the Volcano doesn’t confirm a command?</summary>
+
+Some firmware only reports changes. If the Volcano has already confirmed
+that both outputs are off on this connection, **Disconnect** doesn’t need a
+second report. Starting either output invalidates that confirmation.
+
+If that firmware has sent no status since connecting, **Disconnect** waits
+up to ten seconds. It can then close Bluetooth if the Volcano acknowledged
+both OFF commands. Home Assistant sends a notification asking you to check
+the device. **Stop all** still requires confirmation that both outputs are off.
+
+If a start times out or you cancel it before confirmation, Home Assistant
+tries to turn that output off again. If a temperature read fails while a
+script is waiting for the target, the wait fails too. The example above
+then calls **Stop all**.
+
+</details>
+
+For a [bug report](https://github.com/Chuffnugget/volcano_integration/issues),
+include your Home Assistant version and Bluetooth adapter or proxy. You can
+enable debug logging for `custom_components.volcano_integration` and download
+diagnostics from the integration page. The report omits the device name and
+Bluetooth address and redacts the serial number.
+
+## What's new in v4.0.4
+
+- You can now call `volcano_integration.stop_all` from scripts and automations.
+  It stops the runs you select and turns off heat and air. Bluetooth stays
+  connected and automations stay enabled.
+- Once Home Assistant accepts **Stop all**, closing the dashboard or reloading
+  the integration won’t interrupt it.
+- Home Assistant checks that it can turn the heater or pump off before starting
+  it. If a start times out, it tries to turn that output off again.
+- Fixed a bug that could send a temperature in the wrong unit when switching
+  between °C and °F. The card now shows when the Volcano hasn’t confirmed a setting.
+- Fixed duplicate script starts, clipped auto shutoff times and a reversed
+  brightness slider on right-to-left dashboards.
+
+<details>
+<summary>Earlier releases</summary>
+
+### v4.0.3
+
+- Hold **−** or **+** to scroll, tap the target to type a temperature or save named presets.
+- Add brightness, auto shutoff, vibration, script buttons and **Stop all** to the card.
+  Reorder or hide individual script buttons and collapse the extra controls.
+- Fixed disconnects below 40 °C, rounding of auto shutoff times and conflicting
+  commands when editing the card during shutdown.
+
+### v4.0.0 and v4.0.1
+
+- Added the Hybrid dashboard card, automatic registration, keyboard controls,
+  custom colours and support for renamed entities and multiple Volcanos.
+- Added device settings for vibration and temperature units. The card follows
+  the Volcano’s °C or °F setting, even if Home Assistant uses a different unit.
+- Added Bluetooth discovery through local adapters and active ESPHome proxies,
+  manual address entry and duplicate detection.
+- Fixed repeated warnings when the Volcano is unplugged and connections getting
+  stuck after a unit change. Reconnects check for an available adapter or proxy.
+- Disconnect now turns off the heater and pump first. Fixed incorrect pump
+  status and stale readings after reconnecting.
+- Added device targeting and a configurable Connect timeout. Temperature waits
+  require a fresh reading. Failed actions report errors to scripts.
+- Matched the auto shutoff range to the device, fixed brightness readings and
+  added regular updates for settings and operating time.
+- Added permission checks, diagnostics and firmware details on the device page.
+  A card loading error no longer stops Bluetooth controls from working.
+- Added HACS release ZIPs and download counts.
+
+</details>
 
 ## Contributing
 
-Pull requests and bug reports are welcome.
+Bug reports and pull requests are welcome. The tests use a simulated Volcano.
+They run on your development machine or in GitHub Actions and stay out of the
+HACS download.
 
-The `test_*.py` files are automated tests run by pytest. Card tests use Playwright
-in a browser. GitHub Actions runs both on pushes and pull requests, and before
-uploading a release ZIP. They aren't installed or run on your Home Assistant.
+<details>
+<summary>Run the tests, preview the card and save screenshots</summary>
 
-HACS and hassfest also validate the integration on pushes, pull requests and
-daily. Both can be run manually from the Actions tab. Dependabot checks for
-GitHub Actions updates each week and opens a pull request when updates are available.
-
-Run the Python tests on Linux or WSL with Python 3.14:
+Run the Python tests from the repository root on Linux or WSL with Python 3.14.
 
 ```sh
 python -m venv .venv
@@ -544,10 +486,10 @@ ruff format --check .
 pytest -q --timeout=30
 ```
 
-To test the minimum Home Assistant version, use a separate Python 3.12 environment
-with `requirements-test-min.txt`.
+To check the minimum supported Home Assistant version, use Python 3.12
+and `requirements-test-min.txt` in a separate virtual environment.
 
-Card tests and a local preview use Node 22 and pnpm 10:
+For the browser tests and [local preview](http://127.0.0.1:8765), use Node 22 and pnpm 10.
 
 ```sh
 pnpm install --frozen-lockfile
@@ -556,20 +498,56 @@ pnpm test
 pnpm preview
 ```
 
-The preview runs at `http://127.0.0.1:8765` with a simulated device.
+Run `pnpm run screenshots` to save the card and editor previews in `dist/screenshots/`.
 
-### Releases
+</details>
 
-Set the version in `custom_components/volcano_integration/manifest.json` and use
-a matching GitHub tag, such as `v4.0.3`. Publishing a release runs the checks,
-builds `volcano_integration.zip` and attaches it to the release. Check that the
-workflow succeeds and the asset is attached before announcing it.
+<details>
+<summary>What runs on GitHub?</summary>
 
-For a local ZIP, run `python scripts/package_release.py --tag v4.0.3`. The output
-is `dist/volcano_integration.zip`.
+- The [test workflow](.github/workflows/test.yaml) runs on pushes and pull
+  requests. Both Python jobs (3.12 and 3.14) run Ruff and pytest and build
+  the integration ZIP. A separate job tests the card in Chromium with Playwright.
+- [HACS validation](.github/workflows/validate.yaml) and
+  [hassfest](.github/workflows/hassfest.yml) run on pushes, pull requests
+  and once a day. You can also run these checks and the tests from the
+  [Actions tab](https://github.com/Chuffnugget/volcano_integration/actions).
+- [Dependabot](.github/dependabot.yml) checks for GitHub Actions updates weekly.
 
-HACS uses release-asset download counts. The README badge totals downloads across
-releases; these include updates and direct ZIP downloads, not unique installations.
+</details>
+
+<details>
+<summary>Releases, HACS packaging and download counts</summary>
+
+1. Set `version` in [manifest.json](custom_components/volcano_integration/manifest.json)
+   without the `v`, for example `4.0.4`.
+2. Tag the tested commit with the matching version, for example `v4.0.4`,
+   and publish a GitHub release for that tag.
+3. Check [Package release](https://github.com/Chuffnugget/volcano_integration/actions/workflows/release.yaml)
+   and confirm that `volcano_integration.zip` appears under **Assets** on the release.
+
+Publishing the release triggers the [workflow](.github/workflows/release.yaml).
+Pushing a tag alone runs the usual push checks. The build job checks out
+the tag, runs Ruff, pytest and the browser tests, then checks the version
+before packaging. Only the separate upload job has write access.
+
+To build the same ZIP locally, use the tag that matches your checkout.
+
+```sh
+python scripts/package_release.py --tag v4.0.4
+```
+
+The file is `dist/volcano_integration.zip`. [This repository’s HACS settings](hacs.json)
+tell HACS to download the ZIP attached to the release.
+The [release downloads badge](https://shields.io/badges/git-hub-downloads-all-assets-all-releases)
+adds up downloads of attached files across all releases. Updates and manual
+downloads count too, so one installation can contribute several downloads.
+
+</details>
 
 Thanks to [bpinson999](https://github.com/bpinson999) for reporting the log spam when
 the Volcano is unplugged and testing a fix in [PR #6](https://github.com/Chuffnugget/volcano_integration/pull/6).
+
+<a href="https://coff.ee/chuffnugget" target="_blank">
+  <img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me A Coffee" height="40" />
+</a>

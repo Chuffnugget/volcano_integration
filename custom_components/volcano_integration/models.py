@@ -7,7 +7,7 @@ from .const import BT_STATUS_DISCONNECTED
 
 @dataclass(frozen=True)
 class VolcanoState:
-    """Device readings and connection intent; None represents unknown data."""
+    """Current connection and readings. Missing readings are None."""
 
     bt_status: str = BT_STATUS_DISCONNECTED
     connection_requested: bool = False

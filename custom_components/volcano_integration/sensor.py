@@ -1,4 +1,4 @@
-"""Read-only values using the existing sensor identities."""
+"""Volcano readings and connection status."""
 
 from dataclasses import dataclass
 

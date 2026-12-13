@@ -1,7 +1,6 @@
 """Regression tests for lifecycle, concurrency and device I/O failures."""
 
 import asyncio
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -216,7 +215,7 @@ async def test_poll_programming_error_is_logged_and_does_not_break_stop(
     peripheral.disconnect.assert_awaited_once()
 
 
-async def test_write_timeout_fails_action_and_invalidates_state(manager, peripheral, monkeypatch):
+async def test_write_timeout_invalidates_only_affected_setting(manager, peripheral, monkeypatch):
     await connect_manager(manager)
     monkeypatch.setattr(
         "custom_components.volcano_integration.bluetooth_coordinator.IO_TIMEOUT", 0.01
@@ -229,7 +228,11 @@ async def test_write_timeout_fails_action_and_invalidates_state(manager, periphe
     with pytest.raises(HomeAssistantError, match="command failed"):
         await manager.set_led_brightness(50)
     assert manager.state.led_brightness is None
-    assert not manager.connected
+    assert manager.state.current_temperature == 170
+    assert manager.connected
+    peripheral.write_gatt_char.side_effect = peripheral.write
+    await manager.async_stop_outputs()
+    assert manager.state.heat_state is manager.state.pump_state is False
 
 
 async def test_disconnect_timeout_is_bounded(manager, peripheral, monkeypatch):
@@ -256,10 +259,7 @@ async def test_optional_characteristics_and_invalid_text_do_not_prevent_connecti
         UUID_SERIAL_NUMBER,
     )
 
-    original = peripheral.characteristic
-    peripheral.services.get_characteristic = lambda uuid: (
-        None if uuid == UUID_SERIAL_NUMBER else original(uuid)
-    )
+    peripheral.properties[UUID_SERIAL_NUMBER] = None
     peripheral.values[UUID_FIRMWARE_VERSION] = b"\xff\xfe"
     await connect_manager(manager)
     assert manager.connected
@@ -272,16 +272,14 @@ async def test_optional_characteristics_and_invalid_text_do_not_prevent_connecti
 )
 async def test_advertised_write_mode_is_respected(manager, peripheral, properties, response):
     await connect_manager(manager)
-    peripheral.services.get_characteristic = lambda uuid: SimpleNamespace(
-        uuid=uuid, properties=properties
-    )
+    peripheral.properties[UUID_PUMP_OFF] = properties
     await manager.write_gatt_command(UUID_PUMP_OFF, b"\x00")
     assert peripheral.write_gatt_char.call_args.kwargs == {"response": response}
 
 
 async def test_missing_command_characteristic_fails_without_writing(manager, peripheral):
     await connect_manager(manager)
-    peripheral.services.get_characteristic = lambda uuid: None
+    peripheral.properties[UUID_PUMP_ON] = None
     with pytest.raises(HomeAssistantError, match="unavailable"):
         await manager.write_gatt_command(UUID_PUMP_ON, b"\x01")
     peripheral.write_gatt_char.assert_not_awaited()
@@ -389,9 +387,7 @@ async def test_real_buttons_connect_pump_and_disconnect(hass, integration, perip
 
 async def test_read_only_characteristic_is_never_written(manager, peripheral):
     await connect_manager(manager)
-    peripheral.services.get_characteristic = lambda uuid: SimpleNamespace(
-        uuid=uuid, properties=["read"]
-    )
+    peripheral.properties[UUID_PUMP_ON] = ["read"]
     with pytest.raises(HomeAssistantError, match="not writable"):
         await manager.write_gatt_command(UUID_PUMP_ON, b"\x01")
     peripheral.write_gatt_char.assert_not_awaited()
@@ -401,14 +397,13 @@ async def test_read_only_characteristic_is_never_written(manager, peripheral):
 @pytest.mark.parametrize("error", [RuntimeError("Platform setup failed"), asyncio.CancelledError()])
 async def test_failed_setup_cleans_partial_entities_and_can_reload(hass, entry, ble, error):
     original_forward = hass.config_entries.async_forward_entry_setups
-    managers = []
+    attempts = []
 
     async def partial_setup(*args):
         await original_forward(*args)
         manager = hass.data[DOMAIN][entry.entry_id]
-        managers.append(manager)
         await connect_manager(manager)
-        assert len(manager._listeners) == 21
+        attempts.append((manager, len(manager._listeners)))
         raise error
 
     with (
@@ -418,13 +413,17 @@ async def test_failed_setup_cleans_partial_entities_and_can_reload(hass, entry, 
         assert await async_setup_component(hass, DOMAIN, {})
         await hass.async_block_till_done()
     assert entry.entry_id not in hass.data[DOMAIN]
-    assert not managers[0]._listeners
-    assert managers[0]._run_task is None
+    [(original, listener_count)] = attempts
+    assert listener_count > 0
+    assert not original._listeners
+    assert original._run_task is None
     with patch("homeassistant.setup.async_process_deps_reqs", return_value=True):
         assert await hass.config_entries.async_reload(entry.entry_id)
         await hass.async_block_till_done()
         try:
-            assert hass.data[DOMAIN][entry.entry_id] is not managers[0]
-            assert len(hass.data[DOMAIN][entry.entry_id]._listeners) == 21
+            reloaded = entry.runtime_data
+            assert reloaded is not original
+            assert len(reloaded._listeners) == listener_count
+            assert not original._listeners
         finally:
             await hass.config_entries.async_unload(entry.entry_id)

@@ -12,7 +12,7 @@ REFRESH_OPTION_VALUE = "REFRESH_DEVICE_LIST"
 
 
 class VolcanoConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
-    """Configure one entry per Bluetooth address without opening another scanner."""
+    """Set up one Volcano per Bluetooth address."""
 
     VERSION = 2
 
@@ -34,7 +34,7 @@ class VolcanoConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 else:
                     await self.async_set_unique_id(address.upper())
                     self._abort_if_unique_id_configured()
-                    # Entries made before unique IDs were introduced must also deduplicate.
+                    # Older entries may have an address but no unique ID.
                     if any(
                         entry.data.get("bt_address", "").upper() == address.upper()
                         for entry in self._async_current_entries()

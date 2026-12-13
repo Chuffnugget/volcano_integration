@@ -1,10 +1,13 @@
 """Use real Home Assistant entities/services with a deterministic BLE peripheral."""
 
 import asyncio
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
+import yaml
+from bleak import BleakError
 from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -37,9 +40,23 @@ def enable_custom(enable_custom_integrations):
 
 @pytest.fixture(autouse=True)
 def frontend_setup():
-    """Keep BLE tests independent of HTTP; frontend tests exercise real HA resources."""
+    """Skip HTTP setup outside the frontend tests."""
     with patch("custom_components.volcano_integration.async_setup_frontend") as setup:
         yield setup
+
+
+@pytest.fixture
+def workflow():
+    """Load the script users can copy from the README."""
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+    for block in readme.split("```")[1::2]:
+        language, _, source = block.partition("\n")
+        if language.strip().lower() not in {"yaml", "yml"} or "Volcano Workflow 1" not in source:
+            continue
+        script = yaml.safe_load(source)
+        if isinstance(script, dict) and script.get("alias") == "Volcano Workflow 1":
+            return script
+    pytest.fail("README.md is missing a YAML example with alias 'Volcano Workflow 1'")
 
 
 class FakePeripheral:
@@ -59,6 +76,8 @@ class FakePeripheral:
             UUID_FIRMWARE_VERSION: b"1.9\x00",
             UUID_SERIAL_NUMBER: b"VH123456\x00",
         }
+        self.properties = {}
+        self.refused_writes = set()
         self.services = SimpleNamespace(get_characteristic=self.characteristic)
         self.read_gatt_char = AsyncMock(side_effect=self.read)
         self.write_gatt_char = AsyncMock(side_effect=self.write)
@@ -69,12 +88,21 @@ class FakePeripheral:
         self.notification_callbacks = {}
 
     def characteristic(self, uuid):
-        return SimpleNamespace(uuid=uuid, properties=["read", "write", "notify"])
+        properties = self.properties.get(uuid, ["read", "write", "notify"])
+        if properties is None:
+            return None
+        return SimpleNamespace(uuid=uuid, properties=properties)
+
+    def notify_only(self, uuid):
+        """Keep the register writable but report changes only by notification."""
+        self.properties[uuid] = ["notify", "write"]
 
     async def read(self, uuid):
         return bytearray(self.values.get(uuid, bytes(2)))
 
     async def write(self, characteristic, data, **kwargs):
+        if characteristic.uuid in self.refused_writes:
+            raise BleakError("Write refused")
         if characteristic.uuid in (REGISTER2_UUID, REGISTER3_UUID):
             command = int.from_bytes(data, "little")
             current = int.from_bytes(self.values[characteristic.uuid], "little")

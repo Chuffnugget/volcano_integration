@@ -1,10 +1,9 @@
-"""Writable numbers sharing the same state and validation as service actions."""
+"""Target temperature, display brightness and auto shutoff."""
 
 from dataclasses import dataclass
 
 from homeassistant.components.number import NumberDeviceClass, NumberEntity, NumberEntityDescription
 from homeassistant.const import UnitOfTemperature, UnitOfTime
-from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import EntityCategory
 
 from .const import (
@@ -14,6 +13,9 @@ from .const import (
     MIN_BRIGHTNESS,
     MIN_SHUTOFF_MINUTES,
     MIN_TEMP,
+    UUID_AUTO_SHUT_OFF_SETTING,
+    UUID_HEATER_SETPOINT,
+    UUID_LED_BRIGHTNESS,
 )
 from .entity import VolcanoEntity
 
@@ -21,6 +23,7 @@ from .entity import VolcanoEntity
 @dataclass(frozen=True, kw_only=True)
 class VolcanoNumberDescription(NumberEntityDescription):
     unique_key: str
+    uuid: str
     state_field: str
     setter: str
 
@@ -29,6 +32,7 @@ NUMBERS = (
     VolcanoNumberDescription(
         key="temperature",
         unique_key="heater_temperature_setpoint",
+        uuid=UUID_HEATER_SETPOINT,
         state_field="target_temperature",
         setter="set_heater_temperature",
         name="Volcano Heater Temperature Setpoint",
@@ -42,9 +46,11 @@ NUMBERS = (
     VolcanoNumberDescription(
         key="brightness",
         unique_key="led_brightness_number",
+        uuid=UUID_LED_BRIGHTNESS,
         state_field="led_brightness",
         setter="set_led_brightness",
-        name="Volcano LED Brightness (Writer)",
+        name="Display brightness",
+        has_entity_name=True,
         icon="mdi:brightness-5",
         native_min_value=MIN_BRIGHTNESS,
         native_max_value=MAX_BRIGHTNESS,
@@ -55,6 +61,7 @@ NUMBERS = (
     VolcanoNumberDescription(
         key="shutoff",
         unique_key="auto_shutoff_minutes",
+        uuid=UUID_AUTO_SHUT_OFF_SETTING,
         state_field="auto_shut_off_setting",
         setter="set_auto_shutoff_setting",
         name="Volcano Auto Shutoff Setting",
@@ -82,21 +89,17 @@ class VolcanoNumber(VolcanoEntity, NumberEntity):
         self.entity_description = description
 
     @property
+    def available(self) -> bool:
+        return super().available and self.manager.supports_write(self.entity_description.uuid)
+
+    @property
     def native_value(self):
         return getattr(self.manager.state, self.entity_description.state_field)
 
     async def async_set_native_value(self, value: float) -> None:
         if self.entity_description.key == "temperature":
-            unit = (
-                self.manager.state.temperature_unit or self.manager.state.temperature_unit_fallback
-            )
-            if unit is None:
-                raise HomeAssistantError(
-                    "Volcano temperature unit is unknown; reconnect the device"
-                )
-            # HA passes native Celsius even when this entity is displayed in Fahrenheit.
-            target = value * 9 / 5 + 32 if unit == "F" else value
-            await self.manager.set_heater_temperature(target, unit=unit)
+            # The display unit can change while the command waits for Bluetooth.
+            await self.manager.set_heater_temperature(value, use_device_unit=True)
         else:
             # HA unit conversion can leave a whole minute just below its integer.
             await getattr(self.manager, self.entity_description.setter)(round(value))

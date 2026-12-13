@@ -5,6 +5,8 @@ import json
 from unittest.mock import patch
 
 import pytest
+import voluptuous as vol
+from homeassistant.config_entries import ConfigEntryDisabler
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
@@ -17,8 +19,10 @@ from custom_components.volcano_integration.bluetooth_coordinator import METADATA
 from custom_components.volcano_integration.const import (
     DOMAIN,
     REGISTER3_UUID,
+    UUID_AUTO_SHUT_OFF_SETTING,
     UUID_FIRMWARE_VERSION,
     UUID_HEATER_SETPOINT,
+    UUID_LED_BRIGHTNESS,
 )
 from custom_components.volcano_integration.diagnostics import async_get_config_entry_diagnostics
 
@@ -54,6 +58,44 @@ async def test_temperature_service_rounds_before_writing(hass, integration, peri
     )
     assert integration.state.target_temperature == 171
     assert peripheral.values[UUID_HEATER_SETPOINT] == (1710).to_bytes(4, "little")
+
+
+async def test_setting_actions_round_template_results(hass, integration, peripheral):
+    """Unit conversions can leave a template result just below a whole number."""
+    await connect_manager(integration)
+    assert await async_setup_component(hass, "trace", {})
+    sequence = [
+        {
+            "action": f"{DOMAIN}.set_auto_shutoff_setting",
+            "data": {"minutes": "{{ (123 / 60) * 60 }}"},
+        },
+        {
+            "action": f"{DOMAIN}.set_led_brightness",
+            "data": {"brightness": "{{ (29 / 100) * 100 }}"},
+        },
+    ]
+    config = {"script": {"settings": {"sequence": sequence}}}
+    assert await async_setup_component(hass, "script", config)
+    await hass.services.async_call("script", "settings", {}, blocking=True)
+    assert int.from_bytes(peripheral.values[UUID_AUTO_SHUT_OFF_SETTING], "little") == 123 * 60
+    assert int.from_bytes(peripheral.values[UUID_LED_BRIGHTNESS], "little") == 29
+
+
+@pytest.mark.parametrize(
+    ("action", "field", "minimum", "maximum"),
+    [
+        ("connect", "timeout", 1, 900),
+        ("set_led_brightness", "brightness", 0, 100),
+        ("set_auto_shutoff_setting", "minutes", 30, 360),
+    ],
+)
+def test_action_checks_range_before_rounding(action, field, minimum, maximum):
+    schema = SERVICE_SCHEMAS[action]
+    for value in (minimum, maximum, minimum + 0.7, maximum - 0.5):
+        assert schema({field: str(value)})[field] == round(value)
+    for value in (minimum - 0.1, maximum + 0.1, 10**400, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(vol.Invalid):
+            schema({field: value})
 
 
 async def test_connect_action_waits_for_initial_reads_and_honors_timeout(
@@ -221,6 +263,69 @@ async def test_diagnostics_redact_identity_and_keep_useful_state(hass, entry, in
     assert result["state"]["firmware_version"] == "1.9"
     assert result["connected"] is True
     assert entry.runtime_data is integration
+
+
+async def test_diagnostics_download_after_unload(hass, hass_client, entry, integration):
+    assert await async_setup_component(hass, "http", {})
+    assert await async_setup_component(hass, "diagnostics", {})
+    await hass.async_block_till_done()
+    client = await hass_client()
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    response = await client.get(f"/api/diagnostics/config_entry/{entry.entry_id}")
+    assert response.status == 200
+    assert (await response.json(content_type=None))["data"] == {
+        "config_version": entry.version,
+        "entry_state": entry.state.value,
+    }
+
+
+@pytest.mark.parametrize("persisted", [False, True])
+async def test_diagnostics_download_omits_legacy_repair_titles(
+    hass, hass_client, entry, ble, persisted
+):
+    """Check HA's complete download, including its separately added repairs."""
+    private_name = "Private bedroom AA:BB:CC:DD:11:22"
+    legacy = MockConfigEntry(
+        domain=DOMAIN,
+        title=private_name,
+        version=1,
+        data={"mac_address": "AA:BB:CC:DD:11:22"},
+        disabled_by=ConfigEntryDisabler.USER if persisted else None,
+    )
+    legacy.add_to_hass(hass)
+    issue_id = f"legacy_entry_{legacy.entry_id}"
+    if persisted:
+        # A disabled legacy entry does not migrate again, but an old repair can
+        # still be included in a different Volcano's diagnostics download.
+        ir.async_create_issue(
+            hass,
+            DOMAIN,
+            issue_id,
+            is_fixable=False,
+            is_persistent=True,
+            severity=ir.IssueSeverity.ERROR,
+            translation_key="legacy_configuration",
+            translation_placeholders={"name": private_name},
+        )
+    with patch("homeassistant.setup.async_process_deps_reqs", return_value=True):
+        assert await async_setup_component(hass, DOMAIN, {})
+        await hass.async_block_till_done()
+    try:
+        issue = ir.async_get(hass).async_get_issue(DOMAIN, issue_id)
+        assert issue is not None
+        assert issue.is_persistent
+        assert not issue.translation_placeholders
+        assert private_name not in json.dumps(issue.to_json())
+        assert legacy.title == private_name
+        assert await async_setup_component(hass, "http", {})
+        assert await async_setup_component(hass, "diagnostics", {})
+        await hass.async_block_till_done()
+        client = await hass_client()
+        response = await client.get(f"/api/diagnostics/config_entry/{entry.entry_id}")
+        assert response.status == 200
+        assert private_name not in await response.text()
+    finally:
+        await hass.config_entries.async_unload(entry.entry_id)
 
 
 async def test_legacy_entry_gets_repair_without_changing_data(hass, ble):

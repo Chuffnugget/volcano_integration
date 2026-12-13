@@ -1,32 +1,21 @@
 """Acknowledged commands when notify-only firmware has not sent any state."""
 
 import asyncio
-from types import SimpleNamespace
 
 import pytest
-from bleak import BleakError
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 
 from custom_components.volcano_integration.const import (
     DOMAIN,
     REGISTER2_UUID,
+    REGISTER3_UUID,
     UUID_HEAT_OFF,
     UUID_PUMP_NOTIFICATIONS,
     UUID_PUMP_OFF,
 )
 
 from .conftest import connect_manager
-from .test_firmware_capabilities import notification_only
-
-
-def set_properties(peripheral, uuid, properties):
-    original = peripheral.services.get_characteristic
-    peripheral.services.get_characteristic = lambda requested: (
-        (None if properties is None else SimpleNamespace(uuid=uuid, properties=properties))
-        if requested == uuid
-        else original(requested)
-    )
 
 
 @pytest.fixture
@@ -40,7 +29,7 @@ def short_confirmation(monkeypatch):
 async def test_disconnect_without_status_requires_acknowledgements_and_warns(
     hass, manager, peripheral, short_confirmation, previous_connection, caplog
 ):
-    notification_only(peripheral, UUID_PUMP_NOTIFICATIONS)
+    peripheral.notify_only(UUID_PUMP_NOTIFICATIONS)
     await connect_manager(manager)
     if previous_connection:
         peripheral.notification_callback(None, bytes.fromhex("2020"))
@@ -66,8 +55,8 @@ async def test_disconnect_without_status_requires_acknowledgements_and_warns(
 async def test_disconnect_without_status_rejects_writes_without_response(
     hass, manager, peripheral, short_confirmation, uuid
 ):
-    notification_only(peripheral, UUID_PUMP_NOTIFICATIONS)
-    set_properties(peripheral, uuid, ["write-without-response"])
+    peripheral.notify_only(UUID_PUMP_NOTIFICATIONS)
+    peripheral.properties[uuid] = ["write-without-response"]
     await connect_manager(manager)
     with pytest.raises(HomeAssistantError, match="did not confirm.*still connected"):
         await asyncio.wait_for(manager.async_user_disconnect(), 1)
@@ -81,15 +70,10 @@ async def test_disconnect_without_status_rejects_writes_without_response(
 async def test_disconnect_without_status_still_attempts_both_outputs_on_write_failure(
     hass, manager, peripheral, short_confirmation, failed_uuid
 ):
-    notification_only(peripheral, UUID_PUMP_NOTIFICATIONS)
+    peripheral.notify_only(UUID_PUMP_NOTIFICATIONS)
     await connect_manager(manager)
 
-    async def write(characteristic, data, **kwargs):
-        if characteristic.uuid == failed_uuid:
-            raise BleakError("Write refused")
-        await peripheral.write(characteristic, data, **kwargs)
-
-    peripheral.write_gatt_char.side_effect = write
+    peripheral.refused_writes.add(failed_uuid)
     with pytest.raises(HomeAssistantError, match="Could not turn off.*still connected"):
         await manager.async_user_disconnect()
     assert peripheral.write_gatt_char.await_count == 2
@@ -101,7 +85,7 @@ async def test_disconnect_without_status_still_attempts_both_outputs_on_write_fa
 async def test_first_status_during_off_writes_takes_precedence_over_acknowledgements(
     hass, manager, peripheral, short_confirmation, status
 ):
-    notification_only(peripheral, UUID_PUMP_NOTIFICATIONS)
+    peripheral.notify_only(UUID_PUMP_NOTIFICATIONS)
     await connect_manager(manager)
 
     async def write(characteristic, data, **kwargs):
@@ -124,7 +108,7 @@ async def test_first_status_during_off_writes_takes_precedence_over_acknowledgem
 async def test_disconnect_acknowledgements_cannot_hide_link_loss(
     hass, manager, peripheral, short_confirmation
 ):
-    notification_only(peripheral, UUID_PUMP_NOTIFICATIONS)
+    peripheral.notify_only(UUID_PUMP_NOTIFICATIONS)
     await connect_manager(manager)
 
     async def write(characteristic, data, **kwargs):
@@ -143,7 +127,7 @@ async def test_disconnect_acknowledgements_cannot_hide_link_loss(
 async def test_select_existing_unreported_unit_accepts_acknowledgement(
     hass, integration, peripheral, short_confirmation, unit
 ):
-    notification_only(peripheral, REGISTER2_UUID)
+    peripheral.notify_only(REGISTER2_UUID)
     raw_unit = bytes(2) if unit == "C" else bytes.fromhex("0002")
     peripheral.values[REGISTER2_UUID] = raw_unit
     await connect_manager(integration)
@@ -186,7 +170,7 @@ async def test_select_existing_unreported_unit_accepts_acknowledgement(
 async def test_acknowledged_unit_is_discarded_on_reconnect_without_any_notification(
     manager, peripheral, short_confirmation
 ):
-    notification_only(peripheral, REGISTER2_UUID)
+    peripheral.notify_only(REGISTER2_UUID)
     await connect_manager(manager)
     await manager.set_temperature_unit("F")
     assert manager.state.temperature_unit == "F"
@@ -202,14 +186,13 @@ async def test_acknowledged_unit_is_discarded_on_reconnect_without_any_notificat
 async def test_unreported_unit_does_not_accept_unacknowledged_or_contradictory_writes(
     manager, peripheral, short_confirmation, failure
 ):
-    notification_only(peripheral, REGISTER2_UUID)
-    if failure == "no_response":
-        set_properties(peripheral, REGISTER2_UUID, ["notify", "write-without-response"])
+    mode = "write-without-response" if failure == "no_response" else "write"
+    peripheral.properties[REGISTER2_UUID] = ["notify", mode]
     await connect_manager(manager)
+    if failure == "write_error":
+        peripheral.refused_writes.add(REGISTER2_UUID)
 
     async def write(characteristic, data, **kwargs):
-        if failure == "write_error":
-            raise BleakError("Write refused")
         await peripheral.write(characteristic, data, **kwargs)
         if failure in ("opposite_notification", "malformed"):
             peripheral.notification_callbacks[REGISTER2_UUID](
@@ -222,18 +205,29 @@ async def test_unreported_unit_does_not_accept_unacknowledged_or_contradictory_w
     assert manager.state.temperature_unit != "F"
 
 
-@pytest.mark.parametrize("properties", [None, ["write"], ["notify", "write"], ["read", "write"]])
+@pytest.mark.parametrize(
+    "properties,available",
+    [
+        (None, False),
+        (["write"], False),
+        (["read"], False),
+        (["notify"], False),
+        (["notify", "write"], True),
+        (["read", "write"], True),
+        (["read", "write-without-response"], True),
+    ],
+)
 async def test_unit_selector_availability_follows_device_capabilities(
-    hass, integration, peripheral, properties
+    hass, integration, peripheral, properties, available
 ):
-    original = peripheral.services.get_characteristic
-    set_properties(peripheral, REGISTER2_UUID, properties)
+    peripheral.properties[REGISTER2_UUID] = properties
     await connect_manager(integration)
     select_id = er.async_get(hass).async_get_entity_id(
         "select", DOMAIN, "volcano_temperature_unit_AA:BB:CC:DD:EE:FF"
     )
-    available = properties is not None and ("notify" in properties or "read" in properties)
     assert (hass.states.get(select_id).state != "unavailable") == available
+    if properties == ["read"]:
+        assert integration.state.temperature_unit == "C"
     if not available:
         # HA ignores unavailable entities before their command handler is called.
         await hass.services.async_call(
@@ -242,6 +236,19 @@ async def test_unit_selector_availability_follows_device_capabilities(
         peripheral.write_gatt_char.assert_not_awaited()
     await integration.stop()
     assert hass.states.get(select_id).state == "unavailable"
-    peripheral.services.get_characteristic = original
+    del peripheral.properties[REGISTER2_UUID]
     await connect_manager(integration)
     assert hass.states.get(select_id).state == "°C"
+
+
+@pytest.mark.parametrize("mode", [None, "write", "write-without-response"])
+async def test_vibration_requires_read_and_write(hass, integration, peripheral, mode):
+    peripheral.properties[REGISTER3_UUID] = ["read", mode] if mode else ["read"]
+    await connect_manager(integration)
+    entity_id = er.async_get(hass).async_get_entity_id(
+        "switch", DOMAIN, "volcano_vibration_AA:BB:CC:DD:EE:FF"
+    )
+    assert integration.state.vibration is True
+    assert hass.states.get(entity_id).state == ("on" if mode else "unavailable")
+    await hass.services.async_call("switch", "turn_off", {"entity_id": entity_id}, blocking=True)
+    assert peripheral.write_gatt_char.await_count == int(mode is not None)

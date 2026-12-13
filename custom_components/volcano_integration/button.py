@@ -1,4 +1,4 @@
-"""Commands using the existing button identities."""
+"""Bluetooth, heat and air buttons."""
 
 from dataclasses import dataclass
 
@@ -69,7 +69,8 @@ class VolcanoButton(VolcanoEntity, ButtonEntity):
 
     @property
     def available(self) -> bool:
-        return self.entity_description.method is not None or super().available
+        uuid = self.entity_description.uuid
+        return uuid is None or (super().available and self.manager.supports_write(uuid))
 
     async def async_press(self) -> None:
         description = self.entity_description

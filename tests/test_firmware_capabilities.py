@@ -1,11 +1,9 @@
 """Firmware variants with notification-only status and unavailable display units."""
 
 import asyncio
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from bleak import BleakError
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
@@ -13,6 +11,8 @@ from homeassistant.helpers import entity_registry as er
 from custom_components.volcano_integration.bluetooth_coordinator import METADATA_READS
 from custom_components.volcano_integration.const import (
     DOMAIN,
+    HEATER_ENABLED_MASK,
+    PUMP_ENABLED_MASK,
     REGISTER2_UUID,
     UUID_FIRMWARE_VERSION,
     UUID_HEAT_OFF,
@@ -26,20 +26,126 @@ from custom_components.volcano_integration.const import (
 from .conftest import connect_manager, drain
 
 
-def notification_only(peripheral, uuid):
-    original = peripheral.services.get_characteristic
-    peripheral.services.get_characteristic = lambda requested: (
-        SimpleNamespace(uuid=uuid, properties=["notify", "write"])
-        if requested == uuid
-        else original(requested)
+@pytest.mark.parametrize(
+    "output,on,off", [("heat", UUID_HEAT_ON, UUID_HEAT_OFF), ("pump", UUID_PUMP_ON, UUID_PUMP_OFF)]
+)
+@pytest.mark.parametrize("blocked", ["on", "off"])
+@pytest.mark.parametrize("properties", [None, ["read"]])
+async def test_output_buttons_require_a_writable_stop(
+    hass, integration, peripheral, output, on, off, blocked, properties
+):
+    registry = er.async_get(hass)
+
+    def available(key):
+        entity_id = registry.async_get_entity_id(
+            "button", DOMAIN, f"volcano_{key}_button_{integration.bt_address}"
+        )
+        return hass.states.get(entity_id).state != "unavailable"
+
+    peripheral.properties[off if blocked == "off" else on] = properties
+    await connect_manager(integration)
+    assert not available(f"{output}_on")
+    assert available(f"{output}_off") == (blocked == "on")
+    other = "pump" if output == "heat" else "heat"
+    assert available(f"{other}_on") and available(f"{other}_off")
+    assert available("disconnect")
+
+    await integration.stop()
+    assert available("connect")
+    peripheral.properties[on] = peripheral.properties[off] = ["write-without-response"]
+    await connect_manager(integration)
+    assert available(f"{output}_on") and available(f"{output}_off")
+
+
+@pytest.mark.parametrize(
+    ("off", "on", "other_mask"),
+    [
+        (UUID_HEAT_OFF, UUID_HEAT_ON, PUMP_ENABLED_MASK),
+        (UUID_PUMP_OFF, UUID_PUMP_ON, HEATER_ENABLED_MASK),
+    ],
+)
+async def test_individual_off_uses_only_its_own_notify_only_evidence(
+    manager, peripheral, monkeypatch, off, on, other_mask
+):
+    peripheral.notify_only(UUID_PUMP_NOTIFICATIONS)
+    await connect_manager(manager)
+    monkeypatch.setattr(
+        "custom_components.volcano_integration.bluetooth_coordinator.IO_TIMEOUT", 0.03
     )
+    # The other output can remain on. An already-off output may not notify again.
+    peripheral.notification_callback(None, other_mask.to_bytes(2, "little"))
+    await manager.write_gatt_command(off, b"\x00")
+    with pytest.raises(HomeAssistantError, match="did not confirm"):
+        await manager.write_gatt_command(on, b"\x01")
+    with pytest.raises(HomeAssistantError, match="did not confirm"):
+        await manager.write_gatt_command(off, b"\x00")
+    assert manager.connected
+
+
+@pytest.mark.parametrize(
+    "on,mask", [(UUID_HEAT_ON, HEATER_ENABLED_MASK), (UUID_PUMP_ON, PUMP_ENABLED_MASK)]
+)
+@pytest.mark.parametrize("when", ["during_write", "after_write", "already_on"])
+async def test_notify_only_on_requires_current_session_evidence(
+    manager, peripheral, on, mask, when
+):
+    peripheral.notify_only(UUID_PUMP_NOTIFICATIONS)
+    peripheral.properties[on] = ["write-without-response"]
+    await connect_manager(manager)
+    reported = mask.to_bytes(2, "little")
+    started = asyncio.Event()
+
+    async def write(characteristic, data, **kwargs):
+        assert not kwargs["response"]
+        if when == "during_write":
+            peripheral.notification_callback(None, reported)
+        started.set()
+
+    peripheral.write_gatt_char.side_effect = write
+    if when == "already_on":
+        peripheral.notification_callback(None, reported)
+    task = asyncio.create_task(manager.write_gatt_command(on, b"\x01"))
+    await asyncio.wait_for(started.wait(), 1)
+    if when == "after_write":
+        manager._notification(object(), reported)
+        peripheral.notification_callback(None, bytes(2))
+        await drain()
+        assert not task.done()
+        peripheral.notification_callback(None, reported)
+    await asyncio.wait_for(task, 1)
+    assert peripheral.write_gatt_char.await_count == 1
+
+
+@pytest.mark.parametrize("notify_only", [True, False])
+async def test_stop_all_interrupts_unconfirmed_on(manager, peripheral, notify_only):
+    if notify_only:
+        peripheral.notify_only(UUID_PUMP_NOTIFICATIONS)
+    peripheral.values[UUID_PUMP_NOTIFICATIONS] = bytes(2)
+    await connect_manager(manager)
+    started = asyncio.Event()
+
+    async def write(characteristic, data, **kwargs):
+        if characteristic.uuid == UUID_HEAT_ON:
+            started.set()
+            return
+        await peripheral.write(characteristic, data, **kwargs)
+        if notify_only and characteristic.uuid == UUID_PUMP_OFF:
+            peripheral.notification_callback(None, bytes(2))
+
+    peripheral.write_gatt_char.side_effect = write
+    pending = asyncio.create_task(manager.write_gatt_command(UUID_HEAT_ON, b"\x01"))
+    await asyncio.wait_for(started.wait(), 1)
+    await asyncio.wait_for(manager.async_stop_outputs(), 1)
+    with pytest.raises(HomeAssistantError, match="stopped before confirmation"):
+        await asyncio.wait_for(pending, 1)
+    assert manager.state.heat_state is manager.state.pump_state is False
 
 
 @pytest.mark.parametrize("when", ["during_write", "after_write"])
 async def test_disconnect_accepts_fresh_notification_without_read_support(
     manager, peripheral, when
 ):
-    notification_only(peripheral, UUID_PUMP_NOTIFICATIONS)
+    peripheral.notify_only(UUID_PUMP_NOTIFICATIONS)
     peripheral.values[UUID_PUMP_NOTIFICATIONS] = bytes.fromhex("2020")
     await connect_manager(manager)
     peripheral.notification_callback(None, bytes.fromhex("2020"))
@@ -77,7 +183,7 @@ async def test_disconnect_accepts_fresh_notification_without_read_support(
 async def test_notify_only_disconnect_rejects_new_unknown_or_on_status(
     manager, peripheral, monkeypatch, fresh_status
 ):
-    notification_only(peripheral, UUID_PUMP_NOTIFICATIONS)
+    peripheral.notify_only(UUID_PUMP_NOTIFICATIONS)
     await connect_manager(manager)
     peripheral.notification_callback(None, bytes(2))
 
@@ -96,7 +202,7 @@ async def test_notify_only_disconnect_rejects_new_unknown_or_on_status(
 
 
 async def test_notify_only_disconnect_reports_link_loss_while_waiting(manager, peripheral):
-    notification_only(peripheral, UUID_PUMP_NOTIFICATIONS)
+    peripheral.notify_only(UUID_PUMP_NOTIFICATIONS)
     await connect_manager(manager)
     written = asyncio.Event()
 
@@ -119,7 +225,7 @@ async def test_notify_only_disconnect_reports_link_loss_while_waiting(manager, p
 
 
 async def test_unit_notifications_survive_polling_on_notify_only_register(manager, peripheral):
-    notification_only(peripheral, REGISTER2_UUID)
+    peripheral.notify_only(REGISTER2_UUID)
     await connect_manager(manager)
     assert manager.supports_temperature_unit
     assert manager.state.temperature_unit is None
@@ -141,12 +247,7 @@ async def test_unit_notifications_survive_polling_on_notify_only_register(manage
 async def test_number_falls_back_to_wire_celsius_without_claiming_device_unit(
     hass, integration, peripheral, properties, ha_unit
 ):
-    original = peripheral.characteristic
-    peripheral.services.get_characteristic = lambda uuid: (
-        (None if properties is None else SimpleNamespace(uuid=uuid, properties=properties))
-        if uuid == REGISTER2_UUID
-        else original(uuid)
-    )
+    peripheral.properties[REGISTER2_UUID] = properties
     target_id = er.async_get(hass).async_get_entity_id(
         "number", DOMAIN, "volcano_heater_temperature_setpoint_AA:BB:CC:DD:EE:FF"
     )
@@ -208,7 +309,7 @@ async def test_real_registry_lookup_uses_this_config_entry(hass, entry, integrat
 async def test_notify_only_already_off_disconnect_needs_no_repeated_notification(
     manager, peripheral
 ):
-    notification_only(peripheral, UUID_PUMP_NOTIFICATIONS)
+    peripheral.notify_only(UUID_PUMP_NOTIFICATIONS)
     await connect_manager(manager)
     peripheral.notification_callback(None, bytes(2))
     # Successful off writes do not generate any notifications on this firmware.
@@ -225,15 +326,13 @@ async def test_notify_only_already_off_disconnect_needs_no_repeated_notification
 async def test_notify_only_disconnect_cannot_reuse_unconfirmed_or_obsolete_off(
     manager, peripheral, monkeypatch, reason
 ):
-    notification_only(peripheral, UUID_PUMP_NOTIFICATIONS)
-    original = peripheral.services.get_characteristic
-    # Without acknowledged writes, only a valid current-session status can allow release.
-    peripheral.services.get_characteristic = lambda uuid: (
-        SimpleNamespace(uuid=uuid, properties=["write-without-response"])
-        if uuid in (UUID_HEAT_OFF, UUID_PUMP_OFF)
-        else original(uuid)
-    )
+    peripheral.notify_only(UUID_PUMP_NOTIFICATIONS)
+    peripheral.properties[UUID_HEAT_OFF] = ["write-without-response"]
+    peripheral.properties[UUID_PUMP_OFF] = ["write-without-response"]
     await connect_manager(manager)
+    monkeypatch.setattr(
+        "custom_components.volcano_integration.bluetooth_coordinator.IO_TIMEOUT", 0.02
+    )
     if reason == "cached_state":
         manager._publish(heat_state=False, pump_state=False)
     else:
@@ -243,10 +342,9 @@ async def test_notify_only_disconnect_cannot_reuse_unconfirmed_or_obsolete_off(
             await connect_manager(manager)
             peripheral.disconnect.reset_mock()
         else:
-            await manager.write_gatt_command(UUID_HEAT_ON if reason == "heat_on" else UUID_PUMP_ON)
-    monkeypatch.setattr(
-        "custom_components.volcano_integration.bluetooth_coordinator.IO_TIMEOUT", 0.02
-    )
+            command = UUID_HEAT_ON if reason == "heat_on" else UUID_PUMP_ON
+            with pytest.raises(HomeAssistantError, match="did not confirm"):
+                await manager.write_gatt_command(command)
     with pytest.raises(HomeAssistantError, match="did not confirm.*still connected"):
         await asyncio.wait_for(manager.async_user_disconnect(), 1)
     peripheral.disconnect.assert_not_awaited()
@@ -257,16 +355,11 @@ async def test_notify_only_disconnect_cannot_reuse_unconfirmed_or_obsolete_off(
 async def test_notify_only_already_off_still_requires_both_successful_writes(
     manager, peripheral, failed_uuid
 ):
-    notification_only(peripheral, UUID_PUMP_NOTIFICATIONS)
+    peripheral.notify_only(UUID_PUMP_NOTIFICATIONS)
     await connect_manager(manager)
     peripheral.notification_callback(None, bytes(2))
 
-    async def write(characteristic, data, **kwargs):
-        if characteristic.uuid == failed_uuid:
-            raise BleakError("Write refused")
-        await peripheral.write(characteristic, data, **kwargs)
-
-    peripheral.write_gatt_char.side_effect = write
+    peripheral.refused_writes.add(failed_uuid)
     with pytest.raises(HomeAssistantError, match="Could not turn off.*still connected"):
         await manager.async_user_disconnect()
     assert peripheral.write_gatt_char.await_count == 2
@@ -276,7 +369,7 @@ async def test_notify_only_already_off_still_requires_both_successful_writes(
 async def test_notify_only_unit_fallback_replaced_by_device_and_reset_on_reconnect(
     hass, integration, peripheral
 ):
-    notification_only(peripheral, REGISTER2_UUID)
+    peripheral.notify_only(REGISTER2_UUID)
     await connect_manager(integration)
     registry = er.async_get(hass)
     target_id = registry.async_get_entity_id(
@@ -306,7 +399,7 @@ async def test_notify_only_unit_fallback_replaced_by_device_and_reset_on_reconne
 async def test_malformed_unit_notification_does_not_restore_fallback_during_polling(
     hass, integration, peripheral
 ):
-    notification_only(peripheral, REGISTER2_UUID)
+    peripheral.notify_only(REGISTER2_UUID)
     await connect_manager(integration)
     peripheral.notification_callbacks[REGISTER2_UUID](None, b"\x02")
     async with integration._io_lock:
@@ -326,7 +419,7 @@ async def test_malformed_unit_notification_does_not_restore_fallback_during_poll
 async def test_off_notification_during_on_command_cannot_confirm_later_disconnect(
     manager, peripheral, monkeypatch, uuid
 ):
-    notification_only(peripheral, UUID_PUMP_NOTIFICATIONS)
+    peripheral.notify_only(UUID_PUMP_NOTIFICATIONS)
     await connect_manager(manager)
 
     async def write(characteristic, data, **kwargs):
@@ -335,10 +428,11 @@ async def test_off_notification_during_on_command_cannot_confirm_later_disconnec
         await peripheral.write(characteristic, data, **kwargs)
 
     peripheral.write_gatt_char.side_effect = write
-    await manager.write_gatt_command(uuid)
     monkeypatch.setattr(
         "custom_components.volcano_integration.bluetooth_coordinator.IO_TIMEOUT", 0.02
     )
+    with pytest.raises(HomeAssistantError, match="did not confirm"):
+        await manager.write_gatt_command(uuid)
     with pytest.raises(HomeAssistantError, match="did not confirm.*still connected"):
         await asyncio.wait_for(manager.async_user_disconnect(), 1)
     peripheral.disconnect.assert_not_awaited()
@@ -350,7 +444,7 @@ async def test_off_notification_during_on_command_cannot_confirm_later_disconnec
 async def test_notify_only_unit_selector_waits_for_confirmation(
     hass, integration, peripheral, unit, initial_known, notify_when
 ):
-    notification_only(peripheral, REGISTER2_UUID)
+    peripheral.notify_only(REGISTER2_UUID)
     await connect_manager(integration)
     notify = peripheral.notification_callbacks[REGISTER2_UUID]
     if initial_known:
@@ -406,7 +500,7 @@ async def test_notify_only_unit_selector_waits_for_confirmation(
 async def test_notify_only_unit_already_selected_needs_no_repeat_notification(
     manager, peripheral, unit
 ):
-    notification_only(peripheral, REGISTER2_UUID)
+    peripheral.notify_only(REGISTER2_UUID)
     await connect_manager(manager)
     peripheral.notification_callbacks[REGISTER2_UUID](
         None, bytes(2) if unit == "C" else bytes.fromhex("0002")
@@ -417,11 +511,14 @@ async def test_notify_only_unit_already_selected_needs_no_repeat_notification(
     assert manager.connected
 
 
-@pytest.mark.parametrize("response", [None, bytes(2), b"\x02"])
+@pytest.mark.parametrize(
+    ("response", "after_ack", "expected"),
+    [(None, False, None), (b"\x02", False, None), (bytes(2), False, None), (bytes(2), True, "C")],
+)
 async def test_notify_only_unit_timeout_keeps_connection_and_releases_commands(
-    manager, peripheral, monkeypatch, response
+    manager, peripheral, monkeypatch, response, after_ack, expected
 ):
-    notification_only(peripheral, REGISTER2_UUID)
+    peripheral.notify_only(REGISTER2_UUID)
     await connect_manager(manager)
     peripheral.notification_callbacks[REGISTER2_UUID](None, bytes(2))
     monkeypatch.setattr(
@@ -429,15 +526,27 @@ async def test_notify_only_unit_timeout_keeps_connection_and_releases_commands(
     )
 
     async def write(characteristic, data, **kwargs):
-        await peripheral.write(characteristic, data, **kwargs)
         if characteristic.uuid == REGISTER2_UUID and response is not None:
-            peripheral.notification_callbacks[REGISTER2_UUID](None, response)
+            notify = peripheral.notification_callbacks[REGISTER2_UUID]
+            if after_ack:
+                # A fresh refusal after the write settles the unit.
+                asyncio.get_running_loop().call_soon(notify, None, response)
+                return
+            notify(None, response)
+        await peripheral.write(characteristic, data, **kwargs)
 
     peripheral.write_gatt_char.side_effect = write
     with pytest.raises(HomeAssistantError, match="did not confirm the temperature unit"):
         await asyncio.wait_for(manager.set_temperature_unit("F"), 1)
     assert manager.connected
     assert manager.state.temperature_unit != "F"
+    await manager._read_temperature_unit()
+    assert manager.state.temperature_unit == expected
+    assert manager.state.temperature_unit_fallback is None
+    if expected is None:
+        with pytest.raises(HomeAssistantError, match="unit is unknown"):
+            await manager.set_heater_temperature((350 - 32) * 5 / 9, use_device_unit=True)
+        peripheral.write_gatt_char.assert_awaited_once()
     peripheral.disconnect.assert_not_awaited()
     await asyncio.wait_for(manager.set_led_brightness(45), 1)
     assert manager.state.led_brightness == 45
@@ -445,7 +554,7 @@ async def test_notify_only_unit_timeout_keeps_connection_and_releases_commands(
 
 @pytest.mark.parametrize("interruption", ["link_loss", "stop", "shutdown", "cancel"])
 async def test_notify_only_unit_wait_can_be_interrupted(manager, peripheral, interruption):
-    notification_only(peripheral, REGISTER2_UUID)
+    peripheral.notify_only(REGISTER2_UUID)
     await connect_manager(manager)
     written = asyncio.Event()
 
@@ -473,6 +582,13 @@ async def test_notify_only_unit_wait_can_be_interrupted(manager, peripheral, int
             await asyncio.wait_for(task, 1)
         if interruption == "cancel":
             assert manager.connected
+            await manager._read_temperature_unit()
+            assert manager.state.temperature_unit is None
+            assert manager.state.temperature_unit_fallback is None
+            with pytest.raises(HomeAssistantError, match="unit is unknown"):
+                await manager.set_heater_temperature(180, use_device_unit=True)
+            peripheral.notification_callbacks[REGISTER2_UUID](None, bytes.fromhex("0002"))
+            assert manager.state.temperature_unit == "F"
             await asyncio.wait_for(manager.set_led_brightness(45), 1)
         else:
             assert not manager.connected
@@ -484,7 +600,7 @@ async def test_notify_only_unit_wait_can_be_interrupted(manager, peripheral, int
 
 
 async def test_notify_only_unit_changes_wait_their_turn(manager, peripheral):
-    notification_only(peripheral, REGISTER2_UUID)
+    peripheral.notify_only(REGISTER2_UUID)
     await connect_manager(manager)
     written = asyncio.Queue()
 

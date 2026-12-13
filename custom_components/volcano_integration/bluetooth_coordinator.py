@@ -1,9 +1,9 @@
-"""Own the Volcano connection, serialized I/O and shared device state."""
+"""Bluetooth connection, commands and polling for one Volcano."""
 
 import asyncio
 import logging
-from collections.abc import Callable
-from contextlib import suppress
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
 from typing import Any
 
@@ -24,6 +24,7 @@ from .const import (
     DOMAIN,
     IO_TIMEOUT,
     MAX_BRIGHTNESS,
+    MAX_READING_CELSIUS,
     MAX_RECONNECT_INTERVAL,
     MAX_SHUTOFF_MINUTES,
     MIN_BRIGHTNESS,
@@ -54,6 +55,7 @@ from .protocol import (
     ProtocolError,
     decode_brightness,
     decode_reported_temperature,
+    decode_shutoff_minutes,
     decode_status,
     decode_temperature,
     decode_temperature_unit,
@@ -67,6 +69,12 @@ from .protocol import (
 
 _LOGGER = logging.getLogger(__name__)
 CONNECTION_ERRORS = (BleakError, TimeoutError, OSError, EOFError, ProtocolError)
+MAX_FAILED_POLLS = 3
+OFF_READ_GRACE = 0.2
+WRITE_MODES = {"write", "write-without-response"}
+OFF_OUTPUTS = {UUID_HEAT_OFF: "heat", UUID_PUMP_OFF: "air"}
+ON_TO_OFF = {UUID_HEAT_ON: UUID_HEAT_OFF, UUID_PUMP_ON: UUID_PUMP_OFF}
+OPPOSITE_COMMAND = {**ON_TO_OFF, **{off: on for on, off in ON_TO_OFF.items()}}
 METADATA_READS = (
     (UUID_BLE_FIRMWARE_VERSION, "ble_firmware_version", decode_text),
     (UUID_SERIAL_NUMBER, "serial_number", decode_text),
@@ -74,11 +82,36 @@ METADATA_READS = (
 )
 SETTINGS_READS = (
     (UUID_LED_BRIGHTNESS, "led_brightness", decode_brightness),
-    (UUID_AUTO_SHUT_OFF_SETTING, "auto_shut_off_setting", lambda data: decode_uint(data) // 60),
+    (UUID_AUTO_SHUT_OFF_SETTING, "auto_shut_off_setting", decode_shutoff_minutes),
     (UUID_HOURS_OF_OPERATION, "hours_of_operation", decode_uint),
     (UUID_MINUTES_OF_OPERATION, "minutes_of_operation", decode_uint),
     (REGISTER3_UUID, "vibration", decode_vibration),
 )
+
+
+class _OptionalReadError(HomeAssistantError):
+    """An advertised read failed while the Bluetooth connection was still up."""
+
+
+class _OffReadInterrupted(HomeAssistantError):
+    """Another OFF needs the link before this confirmation has finished."""
+
+    def __init__(self, deadline: float) -> None:
+        super().__init__("Volcano status read interrupted by another OFF command")
+        self.deadline = deadline
+
+
+async def _finish_cleanup(cleanup: asyncio.Task[None]) -> None:
+    """Finish the BLE operation before passing cancellation back to the caller."""
+    cancelled = False
+    while not cleanup.done():
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            cancelled = True
+    cleanup.result()
+    if cancelled:
+        raise asyncio.CancelledError
 
 
 class VolcanoBTManager:
@@ -92,30 +125,54 @@ class VolcanoBTManager:
         self._client: BleakClientWithServiceCache | None = None
         self._use_services_cache = True
         self._run_task: asyncio.Task | None = None
+        self._disconnect_task: asyncio.Task[None] | None = None
+        self._disconnect_callers = 0
+        self._off_completions: set[asyncio.Future[None]] = set()
         self._requested = False
         self._closed = False
         self._lifecycle_lock = asyncio.Lock()
         self._io_lock = asyncio.Lock()
+        self._poll_deadline: asyncio.Timeout | None = None
+        self._read_deadline: asyncio.Timeout | None = None
+        self._off_waiters = 0
+        self._rollback_waiters = 0
+        self._pending_off: dict[asyncio.Future[bool], str] = {}
+        self._failed_polls = 0
+        # Only display-unit commands need to wait for a unit change to settle.
+        self._unit_lock = asyncio.Lock()
         self._disconnected = asyncio.Event()
         self._retry_now = asyncio.Event()
         self._changed = asyncio.Event()
         self._listeners: set[Callable[[], None]] = set()
         self._generation = 0
         self._status_sequence = 0
+        self._poll_status = False
+        self._refresh_status = False
+        self._unit_subscribed = False
         self._status_received = False
         self._unit_write_acknowledged = False
-        self._outputs_notified_off = False
-        self._unit_notification_received = False
+        self._notified_outputs: set[str] = set()
+        self._output_revisions = dict.fromkeys(OFF_OUTPUTS, 0)
+        self._pending_starts: set[asyncio.Future[None]] = set()
+        self._unit_write_uncertain = False
+        self._target_revision = 0
+        self._setpoint_readable = False
+        self._last_unit_notification = 0
         self._unit_sequence = 0
         self._temperature_sequence = 0
+        self._last_failed_sample = 0
         self._temperature_read_at: float | None = None
 
     @property
     def connected(self) -> bool:
         """Ready means initialization and subscriptions have completed."""
+        return not self._closed and self._link_active
+
+    @property
+    def _link_active(self) -> bool:
+        """An OFF or rollback can still use BLE while unload blocks new commands."""
         return (
             self._requested
-            and not self._closed
             and self.state.bt_status == BT_STATUS_CONNECTED
             and self._client is not None
             and self._client.is_connected
@@ -126,27 +183,43 @@ class VolcanoBTManager:
     def connection_requested(self) -> bool:
         return self._requested
 
+    def _properties(self, uuid: str) -> set[str]:
+        if self._client is None:
+            return set()
+        characteristic = self._client.services.get_characteristic(uuid)
+        return set(characteristic.properties) if characteristic is not None else set()
+
+    def supports_write(self, uuid: str) -> bool:
+        """Only offer an ON command when its matching OFF command is writable."""
+        return bool(self._properties(uuid) & WRITE_MODES) and (
+            uuid not in ON_TO_OFF or bool(self._properties(ON_TO_OFF[uuid]) & WRITE_MODES)
+        )
+
     @property
     def supports_temperature_unit(self) -> bool:
-        """Whether this connection can report the physical display unit."""
-        if self._client is None:
-            return False
-        characteristic = self._client.services.get_characteristic(REGISTER2_UUID)
-        return characteristic is not None and bool(
-            {"read", "notify"}.intersection(characteristic.properties)
-        )
+        """Only offer changes when we can write and confirm the unit."""
+        properties = self._properties(REGISTER2_UUID)
+        return bool(properties & WRITE_MODES) and ("read" in properties or self._unit_subscribed)
+
+    @property
+    def supports_vibration(self) -> bool:
+        """Vibration changes require readback of the same register."""
+        properties = self._properties(REGISTER3_UUID)
+        return bool(properties & WRITE_MODES) and "read" in properties
 
     @callback
     def async_add_listener(self, listener: Callable[[], None]) -> Callable[[], None]:
-        """Subscribe without retaining Home Assistant entity objects."""
+        """Subscribe to state changes and return the unsubscribe callback."""
         self._listeners.add(listener)
         return lambda: self._listeners.discard(listener)
 
     @callback
     def _publish(self, **changes: Any) -> None:
-        # Intent can change while status stays DISCONNECTED during retry backoff.
+        # Cancelling a retry can change connection_requested while disconnected.
         changes["connection_requested"] = self._requested
         updated = replace(self.state, **changes)
+        if updated.target_temperature != self.state.target_temperature:
+            self._target_revision += 1
         changed = updated != self.state
         self.state = updated
         # Wake waiters even when two consecutive temperature samples are equal.
@@ -162,12 +235,19 @@ class VolcanoBTManager:
 
     @callback
     def _invalidate(self) -> None:
-        """Never let readings from an old connection satisfy a workflow wait."""
+        """Clear readings and confirmation flags for the previous connection."""
+        for off in OFF_OUTPUTS:
+            self._resolve_off(off, False)
         self._temperature_read_at = None
+        self._poll_status = False
+        self._refresh_status = False
+        self._unit_subscribed = False
         self._status_received = False
         self._unit_write_acknowledged = False
-        self._outputs_notified_off = False
-        self._unit_notification_received = False
+        self._notified_outputs.clear()
+        self._unit_write_uncertain = False
+        self._last_unit_notification = 0
+        self._setpoint_readable = False
         self._publish(
             bt_status=BT_STATUS_DISCONNECTED,
             current_temperature=None,
@@ -200,24 +280,64 @@ class VolcanoBTManager:
 
     async def async_user_disconnect(self) -> None:
         """Turn off both outputs before disconnecting, or cancel a pending connection."""
+        # Join before checking the link. An earlier OFF may have just lost Bluetooth.
+        operation = self._disconnect_task
+        if (operation is None or operation.done()) and not self.connected:
+            # Cancelling a pending connection waits until the worker releases BLE.
+            async with self._lifecycle_lock:
+                if self._closed:
+                    raise HomeAssistantError("Volcano integration is unloaded or shutting down")
+                if not self.connected:
+                    await self._stop_locked()
+                    return
+            operation = self._disconnect_task
+        if operation is None or operation.done():
+            operation = self.hass.async_create_task(
+                self._disconnect_outputs(), "Volcano disconnect"
+            )
+            self._disconnect_task = operation
+            self._disconnect_callers = 0
+        else:
+            operation.remove_done_callback(self._report_disconnect_failure)
+        self._disconnect_callers += 1
+        try:
+            # wait() leaves the OFF writes running if a caller is cancelled, without
+            # reporting a second exception for each abandoned shielded future.
+            await asyncio.wait({operation})
+        except asyncio.CancelledError:
+            if self._disconnect_task is operation:
+                self._disconnect_callers -= 1
+                if not self._disconnect_callers:
+                    operation.add_done_callback(self._report_disconnect_failure)
+            raise
+        if self._disconnect_task is operation:
+            self._disconnect_task = None
+        operation.result()
+
+    def _report_disconnect_failure(self, task: asyncio.Task) -> None:
+        if self._disconnect_task is task:
+            self._disconnect_task = None
+        if not task.cancelled() and (error := task.exception()) is not None:
+            _LOGGER.error("Volcano Disconnect failed after the caller left: %s", error)
+
+    async def _disconnect_outputs(self) -> None:
         async with self._lifecycle_lock:
-            shutdown_confirmed = True
-            if self.connected:
-                try:
-                    async with self._io_lock:
-                        if not self.connected:
-                            raise HomeAssistantError("Volcano is no longer connected")
-                        shutdown_confirmed = await self._turn_off_outputs()
-                        # Reject commands already queued behind these off writes before
-                        # releasing the I/O lock and cancelling the connection worker.
-                        self._requested = False
-                except (HomeAssistantError, *CONNECTION_ERRORS) as err:
-                    if self.connected:
-                        detail = "Bluetooth is still connected. Check the Volcano and retry."
-                    else:
-                        await self._stop_locked()
-                        detail = "Bluetooth was lost. Check heat and air on the Volcano itself."
-                    raise HomeAssistantError(f"{err}. {detail}") from err
+            try:
+                async with self._off_lock():
+                    if not self._link_active:
+                        raise HomeAssistantError("Volcano is no longer connected")
+                    shutdown_confirmed = await self._turn_off_outputs()
+                    # Reject commands queued behind the OFF writes before releasing I/O.
+                    self._requested = False
+            except (HomeAssistantError, *CONNECTION_ERRORS) as err:
+                if self.connected:
+                    detail = "Bluetooth is still connected. Check the Volcano and retry."
+                elif self._link_active:
+                    detail = "The integration is unloading. Check heat and air on the Volcano."
+                else:
+                    await self._stop_locked()
+                    detail = "Bluetooth was lost. Check heat and air on the Volcano itself."
+                raise HomeAssistantError(f"{err}. {detail}") from err
             await self._stop_locked()
             if not shutdown_confirmed:
                 message = (
@@ -233,79 +353,299 @@ class VolcanoBTManager:
                     notification_id=f"{DOMAIN}_{self._config_entry_id}_shutdown_unconfirmed",
                 )
 
-    async def _turn_off_outputs(self) -> bool:
-        """Turn both outputs off; return whether their status confirmed shutdown."""
-        confirmation_sequence = self._status_sequence
-        already_off = (
-            self._outputs_notified_off
-            and self.state.heat_state is False
-            and self.state.pump_state is False
-        )
+    @callback
+    def async_track_stop_all(self, operation: asyncio.Task[None]) -> None:
+        """Keep BLE open through workflow cleanup, before either OFF is queued."""
+        # Only the dedicated Stop all task is safe to wait for. The calling
+        # script may itself be one of the runs it has to cancel.
+        self._off_completions.add(operation)
+        operation.add_done_callback(self._off_completions.discard)
+
+    async def async_stop_outputs(self) -> None:
+        """Turn off heat and air and check the result while keeping Bluetooth connected."""
+        await self._stop_outputs((UUID_HEAT_OFF, UUID_PUMP_OFF), b"\x00")
+
+    async def _stop_outputs(self, outputs: tuple[str, ...], payload: bytes) -> None:
+        """Keep an accepted OFF alive through both its write and status confirmation."""
+        if self._closed and asyncio.current_task() not in self._off_completions:
+            raise HomeAssistantError("Volcano integration is unloaded or shutting down")
+
+        async def stop() -> None:
+            if not await self._turn_off_outputs(outputs, payload):
+                if len(outputs) == 1:
+                    raise HomeAssistantError(
+                        f"Volcano did not confirm that {OFF_OUTPUTS[outputs[0]]} is off"
+                    )
+                raise HomeAssistantError(
+                    "Both OFF commands were acknowledged, but the Volcano did not report "
+                    "its heat or air status. Check the device."
+                )
+
+        # Register before queuing for I/O. Waiting for the whole HA caller could
+        # deadlock unload if that same script is waiting for the reload to finish.
+        done = asyncio.get_running_loop().create_future()
+        self._off_completions.add(done)
+        try:
+            await self._command(stop, off=True)
+        except _OffReadInterrupted as interrupted:
+            await self._wait_for_off_report(outputs[0], interrupted.deadline)
+        finally:
+            self._off_completions.remove(done)
+            done.set_result(None)
+
+    def _reported_outputs(self) -> set[str]:
+        """Return the command UUID matching each known output state."""
+        return {
+            on if state else off
+            for on, off, state in (
+                (UUID_HEAT_ON, UUID_HEAT_OFF, self.state.heat_state),
+                (UUID_PUMP_ON, UUID_PUMP_OFF, self.state.pump_state),
+            )
+            if state is not None
+        }
+
+    async def _turn_on_output(self, uuid: str, payload: bytes) -> None:
+        """Require status confirmation even if the transport accepted the write."""
+        off = ON_TO_OFF[uuid]
+        label = OFF_OUTPUTS[off]
+        attempt: tuple[int, int] | None = None
+        readable = False
+
+        def check_command() -> None:
+            if not self.connected or attempt is None or attempt[0] != self._generation:
+                raise HomeAssistantError(f"Volcano disconnected before confirming {label}")
+            if attempt[1] != self._output_revisions[off]:
+                raise HomeAssistantError(f"Volcano {label} was stopped before confirmation")
+
+        async def refresh() -> None:
+            nonlocal readable
+            check_command()
+            # A notification can arrive while the corresponding read is stalled.
+            # Leave room for OFF between retries on a slow adapter.
+            try:
+                async with self._read_window(limit=1):
+                    readable = await self._read_status()
+            except TimeoutError:
+                readable = False
+
+        async def send() -> None:
+            nonlocal attempt
+            if not self.supports_write(off):
+                self._use_services_cache = False
+                raise HomeAssistantError(
+                    f"Cannot start {label}: the off command is unavailable or not writable"
+                )
+            if "read" in self._properties(UUID_PUMP_NOTIFICATIONS):
+                # A prior ON notification can predate a change at the panel.
+                self._notified_outputs.discard(uuid)
+            before = self._output_revisions[off]
+            # Only a start that reached the write can need an OFF during unload.
+            # Track the operation through rollback, never its enclosing HA script.
+            self._pending_starts.add(done)
+            try:
+                await self._write(uuid, payload)
+            except CONNECTION_ERRORS as err:
+                if not self._link_active:
+                    raise
+                # The Volcano can apply ON even if the response never arrives.
+                raise HomeAssistantError(f"Could not confirm the {label} command") from err
+            finally:
+                if self._output_revisions[off] != before:
+                    attempt = self._generation, self._output_revisions[off]
+            # A status timeout must leave the connection available for OFF.
+            deadline.reschedule(asyncio.get_running_loop().time() + IO_TIMEOUT)
+            await refresh()
+
+        done = asyncio.get_running_loop().create_future()
+        try:
+            async with asyncio.timeout(None) as deadline:
+                await self._command(send)
+                while True:
+                    check_command()
+                    if uuid in (self._reported_outputs() if readable else self._notified_outputs):
+                        return
+                    # A refused read can succeed on the next attempt. Release
+                    # the lock between attempts so Stop all can interrupt.
+                    if "read" in self._properties(UUID_PUMP_NOTIFICATIONS):
+                        await asyncio.sleep(0.1)
+                        await self._command(refresh)
+                    else:
+                        await self._changed.wait()
+        except (TimeoutError, HomeAssistantError, asyncio.CancelledError) as err:
+            if isinstance(err, TimeoutError) and deadline.expired() and self.connected:
+                check_command()
+                if uuid in self._notified_outputs:
+                    return
+            if attempt is not None:
+                cleanup = self.hass.async_create_task(
+                    self._undo_unconfirmed_start(off, attempt), f"Volcano stop unconfirmed {label}"
+                )
+                await _finish_cleanup(cleanup)
+            if not isinstance(err, TimeoutError):
+                raise
+            raise HomeAssistantError(
+                f"Volcano did not confirm that {label} is on. Check the device."
+            ) from err
+        finally:
+            self._pending_starts.discard(done)
+            done.set_result(None)
+
+    async def _undo_unconfirmed_start(self, off: str, attempt: tuple[int, int]) -> None:
+        """Undo only this command, never a later command or a new connection."""
+
+        def still_current() -> bool:
+            return self._link_active and attempt == (self._generation, self._output_revisions[off])
+
+        # A rollback belongs to the expired start. It cannot supersede a new
+        # start queued by the user while the previous confirmation was pending.
+        if not still_current():
+            return
+        async with self._off_lock(rollback=True):
+            if not still_current():
+                return
+            # A previous OFF reading may predate the start. Don't display it
+            # as evidence of shutdown while waiting for a new report.
+            field = "heat_state" if off == UUID_HEAT_OFF else "pump_state"
+            self._publish(**{field: None}, raw_status=None)
+            self._refresh_status = "read" in self._properties(UUID_PUMP_NOTIFICATIONS)
+            try:
+                await self._write(off, b"\x00")
+            except (HomeAssistantError, *CONNECTION_ERRORS) as err:
+                _LOGGER.warning(
+                    "Could not stop unconfirmed Volcano %s. Check the device. %s",
+                    OFF_OUTPUTS[off],
+                    err,
+                )
+
+    async def _turn_off_outputs(
+        self, outputs: tuple[str, ...] = (UUID_HEAT_OFF, UUID_PUMP_OFF), payload: bytes = b"\x00"
+    ) -> bool:
+        """Send the requested OFF commands and wait for their status on this connection."""
         errors = []
         acknowledgements = []
-        for name, uuid in (("heat", UUID_HEAT_OFF), ("air", UUID_PUMP_OFF)):
-            try:
-                acknowledgements.append(await self._write(uuid, b"\x00"))
-            except (HomeAssistantError, *CONNECTION_ERRORS) as err:
-                errors.append(f"{name}: {err}")
-        if errors:
-            raise HomeAssistantError(f"Could not turn off {'; '.join(errors)}")
-
+        if "read" in self._properties(UUID_PUMP_NOTIFICATIONS):
+            # On readable firmware require a fresh read or notification. A cached
+            # OFF can predate a change made at the physical panel.
+            self._notified_outputs.difference_update(outputs)
+        sequence = self._status_sequence
         try:
-            async with asyncio.timeout(IO_TIMEOUT):
+            for uuid in outputs:
+                sequence = self._status_sequence
+                try:
+                    acknowledgements.append(await self._write(uuid, payload))
+                except (HomeAssistantError, *CONNECTION_ERRORS) as err:
+                    errors.append(f"{OFF_OUTPUTS[uuid]}: {err}")
+            if errors:
+                raise HomeAssistantError(f"Could not turn off {'; '.join(errors)}")
+            return await self._confirm_off(outputs, all(acknowledgements))
+        except (HomeAssistantError, asyncio.CancelledError, *CONNECTION_ERRORS):
+            if self.connected:
+                # A write may have taken effect before its response was lost.
+                self._refresh_status = "read" in self._properties(UUID_PUMP_NOTIFICATIONS)
+                if sequence == self._status_sequence:
+                    self._clear_unconfirmed_outputs(outputs)
+            raise
+
+    def _clear_unconfirmed_outputs(self, outputs: tuple[str, ...]) -> None:
+        changes = {}
+        for off in outputs:
+            if off not in self._notified_outputs:
+                changes["heat_state" if off == UUID_HEAT_OFF else "pump_state"] = None
+        if changes:
+            self._publish(**changes, raw_status=None)
+
+    async def _confirm_off(self, outputs: tuple[str, ...], acknowledged: bool) -> bool:
+        wanted = set(outputs)
+        deadline = asyncio.get_running_loop().time() + IO_TIMEOUT
+        # After both OFF writes a second stop has nothing left to preempt.
+        window = self._read_window() if len(outputs) == 1 else asyncio.timeout(IO_TIMEOUT)
+        try:
+            async with window:
                 while True:
                     changed = self._changed
-                    sequence = self._status_sequence
-                    data = await self._read_optional(UUID_PUMP_NOTIFICATIONS)
-                    if data is not None and sequence == self._status_sequence:
-                        self._update_status(data)
-                    if not self.connected:
+                    readable = await self._read_status()
+                    if not self._link_active:
                         raise HomeAssistantError("Volcano disconnected before confirming shutdown")
-                    fresh_status = data is not None or self._status_sequence > confirmation_sequence
-                    if (
-                        fresh_status
-                        and self.state.heat_state is False
-                        and self.state.pump_state is False
-                    ):
+                    if readable and wanted <= self._reported_outputs():
                         return True
-                    if data is None:
-                        characteristic = self._client.services.get_characteristic(
-                            UUID_PUMP_NOTIFICATIONS
-                        )
-                        if characteristic is None or "notify" not in characteristic.properties:
+                    if not readable:
+                        properties = self._properties(UUID_PUMP_NOTIFICATIONS)
+                        if not properties & {"notify", "indicate", "read"}:
                             raise HomeAssistantError("Heat and air status is unavailable")
                         # Notify-only firmware may send nothing when already off.
                         # Only trust an off notification from this connection, with no
                         # intervening ON command or contradictory status.
-                        if (
-                            already_off
-                            and self._outputs_notified_off
-                            and self.state.heat_state is False
-                            and self.state.pump_state is False
-                        ):
+                        if wanted <= self._notified_outputs:
                             return True
                         # Notifications run without the I/O lock. Keep queued commands
                         # blocked until a fresh status confirms both outputs are off.
-                        await changed.wait()
-                    else:
-                        await asyncio.sleep(0.1)
+                        if "read" not in properties:
+                            await changed.wait()
+                            continue
+                    await asyncio.sleep(0.1)
         except TimeoutError as err:
-            if self.connected and not self._status_received and all(acknowledgements):
-                characteristic = self._client.services.get_characteristic(UUID_PUMP_NOTIFICATIONS)
-                if (
-                    characteristic is not None
-                    and "notify" in characteristic.properties
-                    and "read" not in characteristic.properties
-                ):
+            # A notification can confirm shutdown while a concurrent read stalls.
+            if self._link_active and wanted <= self._notified_outputs:
+                return True
+            if (
+                self._link_active
+                and len(outputs) == 1
+                and (self._off_waiters or self._rollback_waiters)
+            ):
+                raise _OffReadInterrupted(deadline) from err
+            if self._link_active and not self._status_received and acknowledged:
+                properties = self._properties(UUID_PUMP_NOTIFICATIONS)
+                if properties & {"notify", "indicate"} and "read" not in properties:
                     # An idle notify-only device may never send its first status.
-                    # Both acknowledged OFF writes are required for this fallback.
+                    # Only Disconnect accepts this after both writes were acknowledged.
+                    # Individual OFF and Stop all still require a status report.
                     return False
-            raise HomeAssistantError("Volcano did not confirm that heat and air are off") from err
+            detail = (
+                "heat and air are off" if len(outputs) == 2 else f"{OFF_OUTPUTS[outputs[0]]} is off"
+            )
+            raise HomeAssistantError(f"Volcano did not confirm that {detail}") from err
+
+    def _resolve_off(self, off: str, confirmed: bool) -> None:
+        """Complete only interrupted requests for this output on this connection."""
+        for waiter, output in self._pending_off.items():
+            if output == off and not waiter.done():
+                waiter.set_result(confirmed)
+
+    async def _wait_for_off_report(self, off: str, deadline: float) -> None:
+        """Let the next command supply a fresh status without holding the I/O lock."""
+        waiter = asyncio.get_running_loop().create_future()
+        self._pending_off[waiter] = off
+        try:
+            async with asyncio.timeout_at(deadline):
+                if await waiter:
+                    return
+        except TimeoutError:
+            pass
+        finally:
+            del self._pending_off[waiter]
+        raise HomeAssistantError(f"Volcano did not confirm that {OFF_OUTPUTS[off]} is off")
 
     async def async_shutdown(self) -> None:
         """Permanently close this entry's manager before waiting for its worker."""
         self._closed = True
+        # A notify-only start may otherwise wait the full timeout for a report
+        # that never arrives. Wake it while the original link can still send OFF.
+        self._publish()
+        # Wait outside both locks. Disconnect needs the lifecycle lock and
+        # individual OFF commands must be able to interrupt each other's reads.
+        pending = self._off_completions | self._pending_starts
+        if (operation := self._disconnect_task) is not None:
+            pending.add(operation)
+        cancelled = False
+        while pending:
+            try:
+                _, pending = await asyncio.wait(pending)
+            except asyncio.CancelledError:
+                # Cancelling a reload must not cut BLE before the OFF writes finish.
+                cancelled = True
         await self.stop()
+        if cancelled:
+            raise asyncio.CancelledError
 
     async def stop(self) -> None:
         """Cancel in-flight connects, polling and backoff, then release BLE."""
@@ -335,22 +675,7 @@ class VolcanoBTManager:
                 try:
                     await self._connect()
                     delay = RECONNECT_INTERVAL
-                    polls = 0
-                    loop = asyncio.get_running_loop()
-                    next_settings_read = loop.time() + SETTINGS_POLL_INTERVAL
-                    while self._requested and self.connected:
-                        async with self._io_lock:
-                            await self._read_temperature()
-                            # Observe changes made on the physical device too.
-                            if polls % 5 == 0:
-                                await self._read_setpoint()
-                                await self._read_temperature_unit()
-                            if loop.time() >= next_settings_read:
-                                await self._read_fields(SETTINGS_READS)
-                                next_settings_read = loop.time() + SETTINGS_POLL_INTERVAL
-                        polls += 1
-                        with suppress(TimeoutError):
-                            await asyncio.wait_for(self._disconnected.wait(), TEMP_POLL_INTERVAL)
+                    await self._poll_connected()
                 except BleakCharacteristicNotFoundError as err:
                     _LOGGER.debug(
                         "Volcano %s has incomplete Bluetooth services: %s", self.bt_address, err
@@ -360,7 +685,7 @@ class VolcanoBTManager:
                 except CONNECTION_ERRORS as err:
                     _LOGGER.debug("Volcano %s unavailable: %s", self.bt_address, err)
                 finally:
-                    await self._finish_disconnect()
+                    await _finish_cleanup(asyncio.create_task(self._disconnect()))
                 if self._requested:
                     _LOGGER.debug("Retrying Volcano connection in %s seconds", delay)
                     await self._wait_retry(delay)
@@ -371,6 +696,85 @@ class VolcanoBTManager:
             self._requested = False
             self._invalidate()
 
+    def _interrupt_reads(self) -> None:
+        """Give a read already on the wire a short grace period to complete."""
+        end = asyncio.get_running_loop().time() + OFF_READ_GRACE
+        for deadline in (self._poll_deadline, self._read_deadline):
+            if deadline is not None and not deadline.expired():
+                when = deadline.when()
+                if when is None or end < when:
+                    deadline.reschedule(end)
+
+    @asynccontextmanager
+    async def _off_lock(self, *, rollback: bool = False) -> AsyncIterator[None]:
+        """Give OFF priority without cancelling a write already on the wire."""
+        self._interrupt_reads()
+        if rollback:
+            self._rollback_waiters += 1
+        else:
+            self._off_waiters += 1
+        try:
+            await self._io_lock.acquire()
+        finally:
+            if rollback:
+                self._rollback_waiters -= 1
+            else:
+                self._off_waiters -= 1
+        try:
+            yield
+        finally:
+            self._io_lock.release()
+
+    @asynccontextmanager
+    async def _read_window(self, *, limit: float | None = None) -> AsyncIterator[None]:
+        """Limit foreground reads, including notification waits, under the I/O lock."""
+        timeout = min(limit, IO_TIMEOUT) if limit is not None else IO_TIMEOUT
+        if self._off_waiters or self._rollback_waiters:
+            timeout = min(OFF_READ_GRACE, timeout)
+        async with asyncio.timeout(timeout) as deadline:
+            self._read_deadline = deadline
+            try:
+                yield
+            finally:
+                self._read_deadline = None
+
+    async def _poll_read(self, read: Callable, *args: Any) -> Any:
+        """Let queued commands run between reads, including between settings."""
+        async with self._io_lock:
+            if self._closed:
+                # Reserve the remaining connection time for shutdown commands.
+                return None
+            if not self._link_active:
+                raise BleakError("Disconnected during polling")
+            return await read(*args)
+
+    async def _poll_connected(self) -> None:
+        loop = asyncio.get_running_loop()
+        next_settings_read = loop.time() + SETTINGS_POLL_INTERVAL
+        polls = 0
+        while self._link_active:
+            try:
+                async with asyncio.timeout(None) as deadline:
+                    self._poll_deadline = deadline
+                    await self._poll_read(self._poll_sensors)
+                    if polls % 5 == 0:
+                        await self._poll_read(self._read_setpoint)
+                        await self._poll_read(self._read_temperature_unit)
+                    if loop.time() >= next_settings_read:
+                        # Publish each field before unlocking so a newer write always wins.
+                        for field in SETTINGS_READS:
+                            await self._poll_read(self._read_fields, (field,))
+                        next_settings_read = loop.time() + SETTINGS_POLL_INTERVAL
+            except TimeoutError:
+                if not deadline.expired():
+                    raise
+                # An OFF command interrupted this cycle. Keep the connection open.
+            finally:
+                self._poll_deadline = None
+            polls += 1
+            with suppress(TimeoutError):
+                await asyncio.wait_for(self._disconnected.wait(), TEMP_POLL_INTERVAL)
+
     async def _wait_retry(self, delay: float) -> None:
         with suppress(TimeoutError):
             await asyncio.wait_for(self._retry_now.wait(), delay)
@@ -378,14 +782,12 @@ class VolcanoBTManager:
     async def _connect(self) -> None:
         """Resolve through HA so local adapters and Bluetooth proxies work."""
         self._publish(bt_status=BT_STATUS_CONNECTING)
-        # Normalize only the lookup; legacy entity IDs retain their original spelling.
+        # Preserve the address spelling in existing unique IDs.
         device = async_ble_device_from_address(self.hass, self.bt_address.upper(), connectable=True)
         if device is None:
             raise BleakError("No connectable advertisement is available")
         async with self._io_lock:
-            # The connector owns its attempt timeouts and retry budget. An outer
-            # 30-second deadline used to interrupt those retries. User Disconnect
-            # and unload can still cancel this worker immediately.
+            # The connector times each attempt. An outer timeout would cut retries short.
             self._client = await establish_connection(
                 BleakClientWithServiceCache,
                 device,
@@ -393,8 +795,7 @@ class VolcanoBTManager:
                 disconnected_callback=self._on_disconnect,
                 use_services_cache=self._use_services_cache,
             )
-            # A connection can succeed with an incomplete cached service table.
-            # Do not enter a retry loop that keeps accepting the same table.
+            # Missing services force fresh discovery on the next attempt.
             for uuid in (UUID_TEMP, UUID_PUMP_NOTIFICATIONS):
                 if self._client.services.get_characteristic(uuid) is None:
                     raise BleakCharacteristicNotFoundError(uuid)
@@ -403,32 +804,68 @@ class VolcanoBTManager:
             await self._read_setpoint()
             await self._read_fields((*METADATA_READS, *SETTINGS_READS))
             client = self._client
-            async with asyncio.timeout(IO_TIMEOUT):
-                await client.start_notify(
-                    UUID_PUMP_NOTIFICATIONS,
-                    lambda sender, data: self._notification(client, data),
-                )
-            # Subscribe before reading to avoid missing a change during setup.
-            # A notification received during the read is newer than its response.
-            status_sequence = self._status_sequence
-            data = await self._read_optional(UUID_PUMP_NOTIFICATIONS)
-            if data is not None and status_sequence == self._status_sequence:
-                self._update_status(data)
-            characteristic = client.services.get_characteristic(REGISTER2_UUID)
-            if characteristic is not None and "notify" in characteristic.properties:
+            self._poll_status = not await self._subscribe_status(client)
+            await self._read_status()
+            if self._properties(REGISTER2_UUID) & {"notify", "indicate"}:
                 try:
                     async with asyncio.timeout(IO_TIMEOUT):
                         await client.start_notify(
                             REGISTER2_UUID,
                             lambda sender, data: self._unit_notification(client, data),
                         )
+                        self._unit_subscribed = True
                 except (BleakError, TimeoutError, OSError, EOFError) as err:
                     _LOGGER.debug("Temperature unit notifications unavailable; polling: %s", err)
             await self._read_temperature_unit()
             if not client.is_connected or self._disconnected.is_set():
                 raise BleakError("Disconnected during initialization")
-            self._use_services_cache = True
+            # Rediscover a partial service table on the next connection.
+            self._use_services_cache = all(self.supports_write(off) for off in OFF_OUTPUTS)
             self._publish(bt_status=BT_STATUS_CONNECTED)
+
+    async def _subscribe_status(self, client: BleakClient) -> bool:
+        """Fall back to polling only when the status register is readable."""
+        properties = self._properties(UUID_PUMP_NOTIFICATIONS)
+        if properties & {"notify", "indicate"}:
+            try:
+                async with asyncio.timeout(IO_TIMEOUT):
+                    await client.start_notify(
+                        UUID_PUMP_NOTIFICATIONS,
+                        lambda sender, data: self._notification(client, data),
+                    )
+                return True
+            except BleakCharacteristicNotFoundError:
+                raise
+            except (BleakError, TimeoutError, OSError, EOFError) as err:
+                if (
+                    "read" not in properties
+                    or not client.is_connected
+                    or self._disconnected.is_set()
+                ):
+                    raise
+                _LOGGER.debug("Heat and air notifications unavailable; polling: %s", err)
+        if "read" not in properties:
+            raise BleakError("Heat and air status is unavailable")
+        return False
+
+    async def _read_status(self) -> bool:
+        """Prefer a notification that arrived during the read over a stale response."""
+        sequence = self._status_sequence
+        try:
+            data = await self._read_optional(UUID_PUMP_NOTIFICATIONS)
+        except _OptionalReadError as err:
+            if not self._link_active and self._poll_status:
+                raise BleakError("Heat and air status is unavailable") from err
+            if sequence == self._status_sequence:
+                self._refresh_status = True
+                if not self._notified_outputs:
+                    self._publish(heat_state=None, pump_state=None, raw_status=None)
+            return False
+        if data is None:
+            return False
+        if sequence == self._status_sequence and not self._disconnected.is_set():
+            self._update_status(data)
+        return True
 
     async def _clear_service_cache(self) -> None:
         """Discard incomplete services before the worker disconnects and retries."""
@@ -453,21 +890,21 @@ class VolcanoBTManager:
     @callback
     def _notification(self, client: BleakClient, data: bytearray) -> None:
         if client is self._client and not self._disconnected.is_set():
-            self._status_sequence += 1
+            self._failed_polls = 0
             self._update_status(data)
-            self._outputs_notified_off = (
-                self.state.heat_state is False and self.state.pump_state is False
-            )
+            self._notified_outputs = self._reported_outputs()
 
     @callback
     def _unit_notification(self, client: BleakClient, data: bytearray) -> None:
         if client is self._client and not self._disconnected.is_set():
-            self._unit_sequence += 1
-            self._unit_notification_received = True
+            self._failed_polls = 0
             self._update_temperature_unit(data)
+            self._last_unit_notification = self._unit_sequence
 
     @callback
     def _update_temperature_unit(self, data: bytes | bytearray | None) -> None:
+        self._unit_sequence += 1
+        self._unit_write_uncertain = False
         self._unit_write_acknowledged = False
         try:
             unit = decode_temperature_unit(data) if data is not None else None
@@ -475,42 +912,53 @@ class VolcanoBTManager:
             unit = None
         self._publish(temperature_unit=unit, temperature_unit_fallback=None)
 
-    async def _read_temperature_unit(self) -> None:
+    async def _read_temperature_unit(self, *, confirming: bool = False) -> None:
+        """Use Celsius as a fallback only when the device has no readable unit."""
         sequence = self._unit_sequence
-        data = await self._read_optional(REGISTER2_UUID)
+        # Both polling and confirmation share the connection with shutdown commands.
+        # Bound each read and leave time to retry within the confirmation deadline.
+        timeout = min(1.0, IO_TIMEOUT / 2) if self.connected else None
+        try:
+            async with asyncio.timeout(timeout):
+                data = await self._read_optional(REGISTER2_UUID)
+        except (_OptionalReadError, TimeoutError, asyncio.CancelledError) as err:
+            cancelled = isinstance(err, asyncio.CancelledError)
+            if sequence == self._unit_sequence and (
+                confirming or (not cancelled and not self._last_unit_notification)
+            ):
+                self._publish(temperature_unit=None, temperature_unit_fallback=None)
+            if cancelled:
+                raise
+            return
         if sequence == self._unit_sequence and not self._disconnected.is_set():
             if data is not None:
                 self._update_temperature_unit(data)
-            elif not self._unit_notification_received and not self._unit_write_acknowledged:
+            elif not (
+                self._last_unit_notification
+                or self._unit_write_acknowledged
+                or self._unit_write_uncertain
+            ):
                 # The wire format is always Celsius. Use it until notify-only
                 # firmware reports a unit, without claiming its display uses C.
                 self._publish(temperature_unit=None, temperature_unit_fallback="C")
 
     @callback
     def _update_status(self, data: bytes | bytearray) -> None:
+        self._status_sequence += 1
         self._status_received = True
         try:
             status = decode_status(data)
         except ProtocolError:
-            self._outputs_notified_off = False
+            self._refresh_status = "read" in self._properties(UUID_PUMP_NOTIFICATIONS)
             self._publish(heat_state=None, pump_state=None, raw_status=data.hex())
         else:
-            if status.heat or status.pump:
-                self._outputs_notified_off = False
+            self._refresh_status = False
             self._publish(heat_state=status.heat, pump_state=status.pump, raw_status=status.raw)
-
-    async def _finish_disconnect(self) -> None:
-        """Keep the worker alive until its BLE disconnect finishes, even if stopped twice."""
-        cleanup = asyncio.create_task(self._disconnect())
-        cancelled = False
-        while not cleanup.done():
-            try:
-                await asyncio.shield(cleanup)
-            except asyncio.CancelledError:
-                cancelled = True
-        cleanup.result()
-        if cancelled:
-            raise asyncio.CancelledError
+            if not status.heat:
+                self._resolve_off(UUID_HEAT_OFF, True)
+            if not status.pump:
+                self._resolve_off(UUID_PUMP_OFF, True)
+        self._notified_outputs.intersection_update(self._reported_outputs())
 
     async def _disconnect(self) -> None:
         async with self._io_lock:
@@ -526,22 +974,51 @@ class VolcanoBTManager:
     async def _read(self, uuid: str) -> bytearray:
         if self._client is None or not self._client.is_connected:
             raise BleakError("Volcano is disconnected")
-        async with asyncio.timeout(IO_TIMEOUT):
-            return await self._client.read_gatt_char(uuid)
+        # A poll or status confirmation already owns the outer deadline.
+        outer = asyncio.current_task() is self._run_task or uuid == UUID_PUMP_NOTIFICATIONS
+        async with asyncio.timeout(IO_TIMEOUT) if outer else self._read_window():
+            data = await self._client.read_gatt_char(uuid)
+        self._failed_polls = 0
+        return data
 
     async def _read_optional(self, uuid: str) -> bytearray | None:
         characteristic = self._client.services.get_characteristic(uuid)
         if characteristic is None or "read" not in characteristic.properties:
+            # Only genuine write-only firmware can rely on an acknowledged target.
+            # Losing readback mid-session must invalidate waits using the old target.
+            if uuid == UUID_HEATER_SETPOINT and (self._setpoint_readable or characteristic is None):
+                self._use_services_cache = False
+                raise _OptionalReadError("Volcano target temperature register is unavailable")
             return None
-        return await self._read(uuid)
+        if uuid == UUID_HEATER_SETPOINT:
+            self._setpoint_readable = True
+        try:
+            return await self._read(uuid)
+        except (BleakError, OSError, EOFError) as err:
+            if not self._client.is_connected or self._disconnected.is_set():
+                raise
+            if isinstance(err, (BleakCharacteristicNotFoundError, EOFError)):
+                if not self.connected:
+                    raise
+                if isinstance(err, BleakCharacteristicNotFoundError):
+                    self._use_services_cache = False
+            # A failed read is distinct from a write-only characteristic. Callers must
+            # never substitute an acknowledgement for a failed readback.
+            _LOGGER.debug("Could not read optional Volcano characteristic %s: %s", uuid, err)
+            raise _OptionalReadError(f"Could not read Volcano characteristic {uuid}") from err
 
     async def _read_fields(self, fields: tuple[tuple[str, str, Callable], ...]) -> None:
         """Refresh optional values under the I/O lock and publish one snapshot."""
         updates = {}
         for uuid, field, decoder in fields:
-            data = await self._read_optional(uuid)
             try:
+                data = await self._read_optional(uuid)
+                # A write-only setting keeps its acknowledged value until disconnect.
+                if data is None and uuid in (UUID_LED_BRIGHTNESS, UUID_AUTO_SHUT_OFF_SETTING):
+                    continue
                 updates[field] = decoder(data) if data is not None else None
+            except _OptionalReadError:
+                updates[field] = None
             except ProtocolError:
                 updates[field] = None
                 _LOGGER.debug("Invalid optional characteristic %s", uuid)
@@ -566,74 +1043,228 @@ class VolcanoBTManager:
             if device is not None and device.sw_version != firmware:
                 registry.async_update_device(device.id, sw_version=firmware)
 
+    async def _probe_link(self) -> None:
+        """Look for a fresh reply when temperature polling goes silent."""
+        await self._read_status()
+        if self._failed_polls:
+            await self._read_setpoint()
+        # An advertised target read can fail while other registers still work.
+        # Give each auxiliary read a short turn so a stalled one can't mask a reply.
+        for uuid in (UUID_LED_BRIGHTNESS, REGISTER2_UUID):
+            if not self._failed_polls or self._off_waiters or self._rollback_waiters:
+                return
+            with suppress(_OptionalReadError, TimeoutError):
+                async with asyncio.timeout(min(1.0, IO_TIMEOUT / 2)):
+                    await self._read_optional(uuid)
+
+    async def _poll_sensors(self) -> None:
+        """Keep OFF available while the peripheral still responds."""
+        try:
+            await self._read_temperature()
+        except CONNECTION_ERRORS as err:
+            if not self._link_active:
+                raise
+            # Wake active waits immediately so their workflows can run Stop all.
+            self._temperature_sequence += 1
+            self._last_failed_sample = self._temperature_sequence
+            self._temperature_read_at = None
+            self._publish(current_temperature=None)
+            self._failed_polls += 1
+            if self._failed_polls == 1:
+                _LOGGER.debug("Volcano temperature poll failed: %s", err)
+            if self._failed_polls >= MAX_FAILED_POLLS and not self._pending_starts:
+                # A cached ON notification can outlive the adapter connection.
+                # Only a fresh read, acknowledgement or notification resets the count.
+                await self._probe_link()
+                # A queued OFF can still work even if none of the reads did.
+                if self._failed_polls and not (self._off_waiters or self._rollback_waiters):
+                    self._disconnected.set()
+                    raise
+                return
+        if self._poll_status or self._refresh_status:
+            await self._read_status()
+
     async def _read_temperature(self) -> None:
         # Waits ignore None, so a cold Volcano can't complete a temperature workflow.
         value = decode_reported_temperature(await self._read(UUID_TEMP))
+        if self._disconnected.is_set():
+            return
         self._temperature_sequence += 1
+        if value is not None and value > MAX_READING_CELSIUS:
+            # Fail the wait even if a valid sample arrives before the waiter runs.
+            self._last_failed_sample = self._temperature_sequence
+            self._temperature_read_at = None
+            self._publish(current_temperature=None)
+            return
         self._temperature_read_at = asyncio.get_running_loop().time()
         self._publish(current_temperature=value)
 
     async def _read_setpoint(self) -> None:
-        data = await self._read_optional(UUID_HEATER_SETPOINT)
-        if data is not None:
-            self._publish(target_temperature=decode_reported_temperature(data))
+        """Refresh the target without replacing an acknowledged write-only setting."""
+        try:
+            data = await self._read_optional(UUID_HEATER_SETPOINT)
+            if data is not None and not self._disconnected.is_set():
+                self._publish(target_temperature=decode_temperature(data))
+        except (_OptionalReadError, ProtocolError):
+            self._publish(target_temperature=None)
 
     async def _write(self, uuid: str, payload: bytes) -> bool:
         """Write a command and return whether the device acknowledged it."""
         characteristic = self._client.services.get_characteristic(uuid)
         if characteristic is None:
             raise HomeAssistantError(f"Volcano characteristic {uuid} is unavailable")
-        if not {"write", "write-without-response"}.intersection(characteristic.properties):
+        if not WRITE_MODES.intersection(characteristic.properties):
             raise HomeAssistantError(f"Volcano characteristic {uuid} is not writable")
-        if uuid in (UUID_HEAT_ON, UUID_PUMP_ON):
-            # An earlier OFF notification cannot confirm a later shutdown once
-            # an ON command has been sent, even if its notification is delayed.
-            self._outputs_notified_off = False
-        # A write without response is sent, but not acknowledged by the device.
+        if uuid == UUID_HEATER_SETPOINT and "read" in characteristic.properties:
+            self._setpoint_readable = True
+        if (output := ON_TO_OFF.get(uuid, uuid)) in OFF_OUTPUTS:
+            self._output_revisions[output] += 1
+        if uuid in ON_TO_OFF:
+            self._resolve_off(ON_TO_OFF[uuid], False)
+        opposite = OPPOSITE_COMMAND.get(uuid)
+        if opposite is not None:
+            self._notified_outputs.discard(opposite)
         acknowledged = "write" in characteristic.properties
-        async with asyncio.timeout(IO_TIMEOUT):
-            await self._client.write_gatt_char(characteristic, payload, response=acknowledged)
-        if uuid in (UUID_HEAT_ON, UUID_PUMP_ON):
-            # An OFF notification delivered during the write can precede the ON.
-            self._outputs_notified_off = False
+        try:
+            async with asyncio.timeout(IO_TIMEOUT):
+                await self._client.write_gatt_char(characteristic, payload, response=acknowledged)
+            if acknowledged:
+                self._failed_polls = 0
+        finally:
+            if opposite is not None:
+                # A notification received during a write can predate the command.
+                self._notified_outputs.discard(opposite)
         return acknowledged
 
-    async def _command(self, operation: Callable, **updates: Any) -> tuple[int, int]:
-        """Serialize all commands with polling; failed writes never look successful."""
+    async def _command(self, operation: Callable, *, off: bool = False) -> tuple[int, int]:
+        """Run one command under the same lock as polling."""
+
+        def can_run() -> bool:
+            return self._link_active if off else self.connected
+
         try:
-            async with self._io_lock:
-                if not self.connected:
+            async with self._off_lock() if off else self._io_lock:
+                if not can_run():
                     raise HomeAssistantError("Volcano is not connected")
+                if not off and self._off_waiters:
+                    # Do not replay a queued ON or setting after the user stops.
+                    raise HomeAssistantError("Volcano command superseded by an OFF request")
                 await operation()
-                if not self.connected:
+                if not can_run():
                     raise HomeAssistantError("Volcano disconnected during the command")
-                self._publish(**updates)
+                self._publish()
                 return self._generation, self._temperature_sequence
         except CONNECTION_ERRORS as err:
-            self._disconnected.set()
-            self._invalidate()
+            # During unload, connected is false even if BLE still works.
+            # Keep the link available for queued OFF commands after a failed write.
+            if not self._link_active:
+                self._disconnected.set()
+                self._invalidate()
+            elif isinstance(err, BleakCharacteristicNotFoundError):
+                self._use_services_cache = False
             raise HomeAssistantError(f"Volcano command failed: {err}") from err
 
     async def write_gatt_command(self, uuid: str, payload: bytes = b"") -> None:
-        await self._command(lambda: self._write(uuid, payload))
+        if uuid in ON_TO_OFF:
+            await self._turn_on_output(uuid, payload)
+        elif uuid in OFF_OUTPUTS:
+            await self._stop_outputs((uuid,), payload)
+        else:
+            await self._command(lambda: self._write(uuid, payload))
+
+    async def _write_setting(
+        self,
+        uuid: str,
+        payload: bytes,
+        field: str,
+        expected: float | int,
+        decoder: Callable,
+        label: str,
+    ) -> None:
+        """Only accept a write acknowledgement alone on write-only firmware."""
+        try:
+            acknowledged = await self._write(uuid, payload)
+            data = await self._read_optional(uuid)
+        except _OptionalReadError as err:
+            self._publish(**{field: None})
+            raise HomeAssistantError(f"Volcano could not confirm the {label} setting") from err
+        except (asyncio.CancelledError, *CONNECTION_ERRORS):
+            # The device may already have applied a write whose response was interrupted.
+            self._publish(**{field: None})
+            raise
+        if not self.connected:
+            raise HomeAssistantError("Volcano disconnected while confirming the setting")
+        if data is None:
+            self._publish(**{field: expected if acknowledged else None})
+            if not acknowledged:
+                raise HomeAssistantError(
+                    f"Volcano cannot confirm {label}: no readback or write acknowledgement"
+                )
+            return
+        try:
+            actual = decoder(data)
+        except ProtocolError as err:
+            self._publish(**{field: None})
+            raise HomeAssistantError(f"Volcano reported an invalid {label}") from err
+        self._publish(**{field: actual})
+        if actual != expected:
+            raise HomeAssistantError(f"Volcano did not confirm the {label} setting")
 
     async def set_heater_temperature(
-        self, temperature: float, *, wait: bool = False, unit: str = "C"
+        self,
+        temperature: float,
+        *,
+        wait: bool = False,
+        unit: str = "C",
+        use_device_unit: bool = False,
     ) -> None:
-        payload = encode_temperature(temperature, unit)
-        generation, sequence = await self._command(
-            lambda: self._write(UUID_HEATER_SETPOINT, payload),
-            target_temperature=decode_temperature(payload),
-        )
+        """Round number entity input in the Volcano's display unit."""
+        target: float
+        generation = self._generation
+
+        async def write_temperature() -> None:
+            nonlocal target
+            value, display_unit = temperature, unit
+            if use_device_unit:
+                self._check_unit_connection(generation)
+                display_unit = self.state.temperature_unit or self.state.temperature_unit_fallback
+                if display_unit is None:
+                    raise HomeAssistantError(
+                        "Volcano temperature unit is unknown; reconnect the device"
+                    )
+                if display_unit == "F":
+                    value = temperature * 9 / 5 + 32
+            payload = encode_temperature(value, display_unit)
+            target = decode_temperature(payload)
+            await self._write_setting(
+                UUID_HEATER_SETPOINT,
+                payload,
+                "target_temperature",
+                target,
+                decode_temperature,
+                "target temperature",
+            )
+
+        if use_device_unit:
+            async with self._unit_lock:
+                generation, sequence = await self._command(write_temperature)
+        else:
+            generation, sequence = await self._command(write_temperature)
         if wait:
-            await self.wait_for_temperature(decode_temperature(payload), generation, sequence)
+            await self.wait_for_temperature(target, generation, sequence)
 
     async def set_led_brightness(self, brightness: int) -> None:
         if not MIN_BRIGHTNESS <= brightness <= MAX_BRIGHTNESS:
             raise ValueError("Brightness must be between 0 and 100")
         await self._command(
-            lambda: self._write(UUID_LED_BRIGHTNESS, brightness.to_bytes(2, "little")),
-            led_brightness=brightness,
+            lambda: self._write_setting(
+                UUID_LED_BRIGHTNESS,
+                brightness.to_bytes(2, "little"),
+                "led_brightness",
+                brightness,
+                decode_brightness,
+                "brightness",
+            )
         )
 
     async def set_auto_shutoff_setting(self, minutes: int) -> None:
@@ -642,60 +1273,131 @@ class VolcanoBTManager:
                 f"Auto shutoff must be {MIN_SHUTOFF_MINUTES}–{MAX_SHUTOFF_MINUTES} minutes"
             )
         await self._command(
-            lambda: self._write(UUID_AUTO_SHUT_OFF_SETTING, (minutes * 60).to_bytes(2, "little")),
-            auto_shut_off_setting=minutes,
+            lambda: self._write_setting(
+                UUID_AUTO_SHUT_OFF_SETTING,
+                (minutes * 60).to_bytes(2, "little"),
+                "auto_shut_off_setting",
+                minutes,
+                decode_shutoff_minutes,
+                "auto shutoff",
+            )
         )
 
     async def set_vibration(self, enabled: bool) -> None:
         async def write_register() -> None:
-            await self._write(REGISTER3_UUID, encode_vibration(enabled))
-            actual = decode_vibration(await self._read(REGISTER3_UUID))
+            if not self.supports_vibration:
+                raise HomeAssistantError("Volcano vibration control is unavailable")
+            try:
+                await self._write(REGISTER3_UUID, encode_vibration(enabled))
+                data = await self._read_optional(REGISTER3_UUID)
+                actual = decode_vibration(data) if data is not None else None
+            except (_OptionalReadError, ProtocolError) as err:
+                self._publish(vibration=None)
+                raise HomeAssistantError("Volcano could not confirm the vibration setting") from err
+            except (asyncio.CancelledError, *CONNECTION_ERRORS):
+                self._publish(vibration=None)
+                raise
             self._publish(vibration=actual)
             if actual != enabled:
                 raise HomeAssistantError("Volcano did not confirm the vibration setting")
 
         await self._command(write_register)
 
+    def _check_unit_connection(self, generation: int) -> None:
+        if not self.connected or generation != self._generation:
+            raise HomeAssistantError("Volcano disconnected during the temperature unit change")
+
     async def set_temperature_unit(self, unit: str) -> None:
         payload = encode_temperature_unit(unit)
+        generation = self._generation
+        sequence = None
+        acknowledged = False
 
         async def write_register() -> None:
-            acknowledged = await self._write(REGISTER2_UUID, payload)
-            await self._read_temperature_unit()
-            if self.state.temperature_unit == unit:
-                return
-            characteristic = self._client.services.get_characteristic(REGISTER2_UUID)
-            if (
-                characteristic is not None
-                and "notify" in characteristic.properties
-                and "read" not in characteristic.properties
-            ):
-                # Notifications do not take the I/O lock, so confirmation can
-                # arrive while other commands remain queued behind this change.
-                try:
-                    async with asyncio.timeout(IO_TIMEOUT):
-                        while True:
-                            changed = self._changed
-                            if not self.connected:
-                                raise HomeAssistantError(
-                                    "Volcano disconnected while confirming the temperature unit"
-                                )
-                            if self.state.temperature_unit == unit:
-                                return
-                            await changed.wait()
-                except TimeoutError as err:
-                    if self.connected and acknowledged and not self._unit_notification_received:
-                        # Selecting the existing unit need not produce a notification.
-                        # Use the acknowledged setting until the device reports one.
-                        self._unit_write_acknowledged = True
-                        self._publish(temperature_unit=unit, temperature_unit_fallback=None)
-                        return
-                    raise HomeAssistantError(
-                        "Volcano did not confirm the temperature unit"
-                    ) from err
-            raise HomeAssistantError("Volcano did not confirm the temperature unit")
+            nonlocal sequence, acknowledged
+            self._check_unit_connection(generation)
+            if not self.supports_temperature_unit:
+                raise HomeAssistantError("Volcano temperature unit control is unavailable")
+            sequence = self._unit_sequence
+            try:
+                acknowledged = await self._write(REGISTER2_UUID, payload)
+            finally:
+                # The device can repeat its previous unit before applying the write.
+                # A matching notification counts immediately. A refusal must be newer.
+                if self.state.temperature_unit != unit:
+                    sequence = self._unit_sequence
 
-        await self._command(write_register)
+        async with self._unit_lock:
+            try:
+                await self._command(write_register)
+                await self._confirm_temperature_unit(unit, generation, sequence, acknowledged)
+            except (HomeAssistantError, asyncio.CancelledError) as err:
+                if sequence is None or not self.connected or generation != self._generation:
+                    raise
+                # One old readback can predate the change. Preserve a fresh
+                # notification or a unit repeatedly read through the timeout.
+                samples = self._unit_sequence - sequence
+                reported = self.state.temperature_unit
+                fresh = self._last_unit_notification > sequence or (
+                    samples > 0 and reported == unit
+                )
+                refused = (
+                    samples > 1
+                    and reported is not None
+                    and not isinstance(err, asyncio.CancelledError)
+                )
+                if not fresh and not refused:
+                    self._unit_write_uncertain = True
+                    self._unit_write_acknowledged = False
+                    self._publish(temperature_unit=None, temperature_unit_fallback=None)
+                raise
+
+    async def _confirm_temperature_unit(
+        self, unit: str, generation: int, sequence: int, acknowledged: bool
+    ) -> None:
+        readable = "read" in self._properties(REGISTER2_UUID)
+        retry_delay = 0.1
+
+        def confirmed() -> bool:
+            self._check_unit_connection(generation)
+            # An already selected unit on notify-only firmware may not be repeated.
+            return self.state.temperature_unit == unit and (
+                self._unit_sequence != sequence or (not readable and acknowledged)
+            )
+
+        async def refresh() -> None:
+            if not confirmed():
+                await self._read_temperature_unit(confirming=True)
+
+        try:
+            async with asyncio.timeout(IO_TIMEOUT):
+                while True:
+                    if readable:
+                        await self._command(refresh)
+                    if confirmed():
+                        return
+                    # A successful read can still contain the pre-write unit.
+                    # Keep number commands queued, but free Bluetooth for OFF.
+                    if readable:
+                        with suppress(TimeoutError):
+                            await asyncio.wait_for(self._changed.wait(), retry_delay)
+                        retry_delay = min(1.0, retry_delay * 2)
+                    else:
+                        await self._changed.wait()
+        except TimeoutError:
+            if confirmed():
+                return
+            if (
+                acknowledged
+                and not readable
+                and (not self._last_unit_notification or self._unit_write_uncertain)
+            ):
+                # Setting the existing unit need not trigger a notification.
+                self._unit_write_acknowledged = True
+                self._unit_write_uncertain = False
+                self._publish(temperature_unit=unit, temperature_unit_fallback=None)
+                return
+        raise HomeAssistantError("Volcano did not confirm the temperature unit")
 
     async def wait_until_connected(self, timeout: float = CONNECT_WAIT_TIMEOUT) -> None:
         try:
@@ -721,26 +1423,42 @@ class VolcanoBTManager:
         sequence: int,
         timeout: float = TEMPERATURE_TIMEOUT,
     ) -> None:
-        """Preserve 'reaches or exceeds' semantics using fresh same-session samples."""
+        """Wait for a new reading at or above the target on this connection."""
+        revision = self._target_revision
+
+        def reached() -> bool:
+            if not self.connected or generation != self._generation:
+                raise HomeAssistantError("Volcano disconnected while waiting for temperature")
+            if self._last_failed_sample > sequence:
+                raise HomeAssistantError("Could not read the Volcano temperature while waiting")
+            if self.state.target_temperature != target or revision != self._target_revision:
+                raise HomeAssistantError("Volcano temperature target changed while waiting")
+            return (
+                self._temperature_sequence > sequence
+                and self._temperature_read_at is not None
+                and asyncio.get_running_loop().time() - self._temperature_read_at
+                <= 5 * TEMP_POLL_INTERVAL
+                and self.state.current_temperature is not None
+                and self.state.current_temperature >= target
+            )
+
         try:
             async with asyncio.timeout(timeout):
                 while True:
                     changed = self._changed
-                    if not self.connected or generation != self._generation:
-                        raise HomeAssistantError(
-                            "Volcano disconnected while waiting for temperature"
-                        )
-                    if self.state.target_temperature != target:
-                        raise HomeAssistantError("Volcano temperature target changed while waiting")
-                    if (
-                        self._temperature_sequence > sequence
-                        and self._temperature_read_at is not None
-                        and asyncio.get_running_loop().time() - self._temperature_read_at
-                        <= 5 * TEMP_POLL_INTERVAL
-                        and self.state.current_temperature is not None
-                        and self.state.current_temperature >= target
-                    ):
-                        return
+                    if reached():
+                        # The panel can change the target between its five-poll
+                        # refreshes. Check again before a workflow starts the pump.
+                        async with self._io_lock:
+                            if reached():
+                                try:
+                                    await self._read_setpoint()
+                                except CONNECTION_ERRORS as err:
+                                    raise HomeAssistantError(
+                                        "Could not verify the Volcano temperature target"
+                                    ) from err
+                                if reached():
+                                    return
                     await changed.wait()
         except TimeoutError as err:
             raise HomeAssistantError(

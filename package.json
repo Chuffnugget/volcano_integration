@@ -2,7 +2,8 @@
   "name": "volcano-hybrid-card-tests",
   "private": true,
   "scripts": {
-    "test": "node --test tests/frontend/card.test.cjs",
+    "test": "node --test --test-concurrency=2",
+    "screenshots": "node scripts/card_screenshots.cjs",
     "preview": "node scripts/card_preview.cjs"
   },
   "devDependencies": { "playwright": "1.62.1" }

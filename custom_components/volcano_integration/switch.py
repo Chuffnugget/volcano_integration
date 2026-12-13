@@ -1,4 +1,4 @@
-"""Expose the Hybrid's vibration setting without changing existing entities."""
+"""Vibration switch for the Volcano Hybrid."""
 
 from typing import Any
 
@@ -25,7 +25,11 @@ class VolcanoVibrationSwitch(VolcanoEntity, SwitchEntity):
 
     @property
     def available(self) -> bool:
-        return super().available and self.manager.state.vibration is not None
+        return (
+            super().available
+            and self.manager.supports_vibration
+            and self.manager.state.vibration is not None
+        )
 
     @property
     def is_on(self) -> bool | None:

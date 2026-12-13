@@ -1,13 +1,68 @@
-"""Keep whole native minutes when Home Assistant converts duration units."""
+"""Check writable numbers and Home Assistant duration conversions."""
 
 import pytest
 from homeassistant.components.number import UNIT_CONVERTERS, NumberDeviceClass
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 
-from custom_components.volcano_integration.const import DOMAIN, UUID_AUTO_SHUT_OFF_SETTING
+from custom_components.volcano_integration.const import (
+    DOMAIN,
+    UUID_AUTO_SHUT_OFF_SETTING,
+    UUID_HEATER_SETPOINT,
+    UUID_LED_BRIGHTNESS,
+)
 
 from .conftest import connect_manager, drain
+
+
+@pytest.mark.parametrize("custom_name", [None, "Bedroom display"])
+async def test_display_brightness_keeps_registered_id_and_name(
+    hass, entry, integration, custom_name
+):
+    registry = er.async_get(hass)
+    unique_id = f"volcano_led_brightness_number_{integration.bt_address}"
+    entity_id = registry.async_get_entity_id("number", DOMAIN, unique_id)
+    old_id = "number.volcano_led_brightness_writer"
+    registry.async_update_entity(entity_id, new_entity_id=old_id, name=custom_name)
+    await hass.async_block_till_done()
+
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    assert registry.async_get_entity_id("number", DOMAIN, unique_id) == old_id
+    registered = registry.async_get(old_id)
+    assert registered.original_name == "Display brightness"
+    assert registered.name == custom_name
+
+
+@pytest.mark.parametrize(
+    ("uuid", "key", "value"),
+    [
+        (UUID_HEATER_SETPOINT, "heater_temperature_setpoint", 190),
+        (UUID_LED_BRIGHTNESS, "led_brightness_number", 38),
+        (UUID_AUTO_SHUT_OFF_SETTING, "auto_shutoff_minutes", 50),
+    ],
+)
+@pytest.mark.parametrize("mode", [None, "write", "write-without-response"])
+async def test_number_availability_follows_write_support(
+    hass, integration, peripheral, uuid, key, value, mode
+):
+    peripheral.properties[uuid] = ["read", mode] if mode else ["read"]
+    await connect_manager(integration)
+    entity_id = er.async_get(hass).async_get_entity_id(
+        "number", DOMAIN, f"volcano_{key}_{integration.bt_address}"
+    )
+    assert (hass.states.get(entity_id).state != "unavailable") == (mode is not None)
+    await hass.services.async_call(
+        "number", "set_value", {"entity_id": entity_id, "value": value}, blocking=True
+    )
+    if mode:
+        peripheral.write_gatt_char.assert_awaited_once()
+        assert peripheral.write_gatt_char.await_args.kwargs["response"] == (mode == "write")
+    else:
+        peripheral.write_gatt_char.assert_not_awaited()
+        await integration.stop()
+        del peripheral.properties[uuid]
+        await connect_manager(integration)
+        assert hass.states.get(entity_id).state != "unavailable"
 
 
 async def shutoff_entity(hass, integration, unit):

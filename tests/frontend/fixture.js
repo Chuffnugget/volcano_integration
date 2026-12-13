@@ -1,7 +1,7 @@
 /* Test-only Home Assistant facade. Never included in the HACS release. */
 export function setup(card, options = {}) {
-  const keys = { current: "current_temperature", target: "heater_temperature_setpoint", heat: "heat_status", air: "pump_status", connection: "bt_status", brightness: "led_brightness_number", shutoff: "auto_shutoff_minutes", vibration: "vibration" };
-  const ids = { current: "sensor.renamed_current", target: "number.renamed_target", heat: "sensor.renamed_heat", air: "sensor.renamed_air", connection: "sensor.renamed_bluetooth", brightness: "number.renamed_brightness", shutoff: "number.renamed_shutoff", vibration: "switch.renamed_vibration" };
+  const keys = { current: "current_temperature", target: "heater_temperature_setpoint", heat: "heat_status", air: "pump_status", connection: "bt_status", brightness: "led_brightness_number", shutoff: "auto_shutoff_minutes", vibration: "vibration", heatOn: "heat_on_button", airOn: "pump_on_button" };
+  const ids = { current: "sensor.renamed_current", target: "number.renamed_target", heat: "sensor.renamed_heat", air: "sensor.renamed_air", connection: "sensor.renamed_bluetooth", brightness: "number.renamed_brightness", shutoff: "number.renamed_shutoff", vibration: "switch.renamed_vibration", heatOn: "button.renamed_heat_on", airOn: "button.renamed_air_on" };
   const registry = Object.entries(ids).map(([role, entity_id]) => ({
     entity_id, device_id: "volcano-one", platform: "volcano_integration", unique_id: `volcano_${keys[role]}_aa:bb:cc:dd:ee:ff`, disabled_by: null,
   }));
@@ -15,6 +15,8 @@ export function setup(card, options = {}) {
       [ids.target]: { state: "180", attributes: { unit_of_measurement: "°C", device_temperature_unit: "C", min: 40, max: 230, step: 1 } },
       [ids.heat]: { state: "OFF", attributes: {} },
       [ids.air]: { state: "OFF", attributes: {} },
+      [ids.heatOn]: { state: "unknown", attributes: {} },
+      [ids.airOn]: { state: "unknown", attributes: {} },
       [ids.connection]: { state: "CONNECTED", attributes: {} },
       [ids.brightness]: { state: "80", attributes: { min: 0, max: 100, step: 1, unit_of_measurement: "%" } },
       [ids.shutoff]: { state: "120", attributes: { min: 30, max: 360, step: 1, unit_of_measurement: "min" } },
@@ -35,8 +37,19 @@ export function setup(card, options = {}) {
       if (demo.failure) throw new Error(demo.failure);
       const failure = demo.failures?.[data.entity_id] || demo.failures?.[service];
       if (failure) throw new Error(failure);
-      if (demo.pause) await new Promise(resolve => { demo.resume = resolve; });
+      if (demo.pauseServices?.includes(service)) await new Promise(resolve => { demo.resumeServices[service] = resolve; });
+      else if (demo.pause) await new Promise(resolve => { demo.resume = resolve; });
       if (!demo.confirm) return;
+      if (domain === "volcano_integration" && service === "stop_all") {
+        for (const entity of data.entity_id || []) {
+          const state = hass.states[entity];
+          if (!state) continue;
+          state.attributes.current = 0;
+          if (entity.startsWith("script.")) state.state = "off";
+        }
+        hass.states[ids.heat].state = "OFF";
+        hass.states[ids.air].state = "OFF";
+      }
       if (domain === "volcano_integration" && service === "stop_automation_runs") {
         hass.states[data.entity_id].attributes.current = 0;
       }
@@ -50,10 +63,11 @@ export function setup(card, options = {}) {
         const state = hass.states[data.entity_id];
         // HA converts to native Celsius; the integration rounds in the device's unit.
         const fahrenheit = state.attributes.unit_of_measurement === "°F";
-        const native = fahrenheit ? (data.value - 32) * 5 / 9 : data.value;
+        const kelvin = state.attributes.unit_of_measurement === "K";
+        const native = kelvin ? data.value - 273.15 : fahrenheit ? (data.value - 32) * 5 / 9 : data.value;
         const celsius = state.attributes.device_temperature_unit === "F"
           ? Math.round((Math.round(native * 9 / 5 + 32) - 32) * 5 / 9 * 10) / 10 : Math.round(native);
-        const value = fahrenheit ? Number((celsius * 9 / 5 + 32).toFixed(4)) : celsius;
+        const value = kelvin ? celsius + 273.15 : fahrenheit ? Number((celsius * 9 / 5 + 32).toFixed(4)) : celsius;
         state.state = String(value);
       }
       if (service.startsWith("heat_")) hass.states[ids.heat].state = service.endsWith("on") ? "ON" : "OFF";
@@ -69,7 +83,7 @@ export function setup(card, options = {}) {
       card.hass = hass;
     },
   };
-  const demo = { card, hass, ids, registry, calls, confirm: true,
+  const demo = { card, hass, ids, registry, calls, confirm: true, resumeServices: {},
     get subscriptions() { return subscriptions; },
     update(role, state, attributes) {
       hass.states[ids[role]] = { ...hass.states[ids[role]], state, attributes: { ...hass.states[ids[role]].attributes, ...attributes } };

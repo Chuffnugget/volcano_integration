@@ -7,7 +7,12 @@ from bleak import BleakError
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 
-from custom_components.volcano_integration.const import DOMAIN, REGISTER2_UUID, UUID_HEATER_SETPOINT
+from custom_components.volcano_integration.const import (
+    DOMAIN,
+    REGISTER2_UUID,
+    UUID_HEATER_SETPOINT,
+    UUID_PUMP_NOTIFICATIONS,
+)
 from custom_components.volcano_integration.protocol import (
     decode_temperature,
     decode_temperature_unit,
@@ -117,28 +122,340 @@ async def test_unit_notification_wins_over_stale_read(manager, peripheral):
     assert manager.state.temperature_unit is None
 
 
-async def test_unit_polling_works_when_notifications_are_unsupported(manager, peripheral):
-    original = peripheral.notify
+@pytest.mark.parametrize("notify", [True, False])
+@pytest.mark.parametrize("unit,expected", [("F", 1767), ("C", 1770)])
+async def test_stale_unit_read_keeps_queued_number_in_correct_unit(
+    manager, peripheral, notify, unit, expected
+):
+    previous = bytes(2) if unit == "F" else bytes.fromhex("0002")
+    peripheral.values[REGISTER2_UUID] = previous
+    if not notify:
+        peripheral.properties[REGISTER2_UUID] = ["read", "write"]
+    await connect_manager(manager)
+    stale = asyncio.Event()
+
+    async def read(uuid):
+        if uuid == REGISTER2_UUID and (notify or not stale.is_set()):
+            stale.set()
+            return previous
+        return await peripheral.read(uuid)
+
+    peripheral.read_gatt_char.side_effect = read
+    change = asyncio.create_task(manager.set_temperature_unit(unit))
+    await asyncio.wait_for(stale.wait(), 1)
+    target = asyncio.create_task(
+        manager.set_heater_temperature((350 - 32) * 5 / 9, use_device_unit=True)
+    )
+    try:
+        if notify:
+            await drain()
+            assert not target.done()
+            peripheral.notification_callbacks[REGISTER2_UUID](
+                None, peripheral.values[REGISTER2_UUID]
+            )
+        await asyncio.wait_for(asyncio.gather(change, target), 2)
+        assert manager.state.temperature_unit == unit
+        assert peripheral.values[UUID_HEATER_SETPOINT] == expected.to_bytes(4, "little")
+    finally:
+        change.cancel()
+        target.cancel()
+        await asyncio.gather(change, target, return_exceptions=True)
+
+
+@pytest.mark.parametrize("failure", ["cancel", "busy", "stall"])
+async def test_stale_unit_then_failed_confirmation_blocks_queued_number(
+    manager, peripheral, monkeypatch, failure
+):
+    monkeypatch.setattr(
+        "custom_components.volcano_integration.bluetooth_coordinator.IO_TIMEOUT", 0.45
+    )
+    await connect_manager(manager)
+    notify = peripheral.notification_callbacks[REGISTER2_UUID]
+    notify(None, bytes(2))
+    stale = asyncio.Event()
+    reads = 0
+
+    async def read(uuid):
+        nonlocal reads
+        if uuid == REGISTER2_UUID:
+            reads += 1
+            if failure == "stall" and reads >= 3:
+                # The overall deadline cancels a third read after two old replies.
+                await asyncio.Future()
+            if failure == "busy" and stale.is_set():
+                raise BleakError("Register busy")
+            stale.set()
+            return bytes(2)
+        return await peripheral.read(uuid)
+
+    peripheral.read_gatt_char.side_effect = read
+    change = asyncio.create_task(manager.set_temperature_unit("F"))
+    await asyncio.wait_for(stale.wait(), 1)
+    celsius = (350 - 32) * 5 / 9
+    target = asyncio.create_task(manager.set_heater_temperature(celsius, use_device_unit=True))
+    await drain()
+    assert not target.done()
+    if failure == "cancel":
+        change.cancel()
+    with pytest.raises(asyncio.CancelledError if failure == "cancel" else HomeAssistantError):
+        await change
+    if failure == "stall":
+        assert reads >= 3
+    with pytest.raises(HomeAssistantError, match="unit is unknown"):
+        await target
+    peripheral.write_gatt_char.assert_awaited_once()
+    assert manager.state.temperature_unit is manager.state.temperature_unit_fallback is None
+    notify(None, peripheral.values[REGISTER2_UUID])
+    await manager.set_heater_temperature(celsius, use_device_unit=True)
+    assert peripheral.values[UUID_HEATER_SETPOINT] == (1767).to_bytes(4, "little")
+
+
+async def test_unit_polling_works_when_notifications_are_unsupported(
+    manager, peripheral, monkeypatch
+):
+    monkeypatch.setattr(
+        "custom_components.volcano_integration.bluetooth_coordinator.TEMP_POLL_INTERVAL", 0.01
+    )
 
     async def notify(uuid, callback):
         if uuid == REGISTER2_UUID:
             raise BleakError("Notifications unavailable")
-        await original(uuid, callback)
+        await peripheral.notify(uuid, callback)
 
     peripheral.start_notify.side_effect = notify
     peripheral.values[REGISTER2_UUID] = bytes.fromhex("0002")
     await connect_manager(manager)
     assert manager.state.temperature_unit == "F"
+    assert REGISTER2_UUID not in peripheral.notification_callbacks
+
+    # Change the unit on the panel after the initial read, without sending an update.
+    peripheral.values[REGISTER2_UUID] = bytes(2)
+    async with asyncio.timeout(1):
+        while manager.state.temperature_unit != "C":
+            await manager._changed.wait()
     assert manager.connected
+
+
+async def test_indication_only_unit_change_does_not_delay_stop(manager, peripheral):
+    peripheral.values[UUID_PUMP_NOTIFICATIONS] = bytes.fromhex("2020")
+    peripheral.properties[REGISTER2_UUID] = ["indicate", "write"]
+    await connect_manager(manager)
+    assert manager.supports_temperature_unit
+    indicate = peripheral.notification_callbacks[REGISTER2_UUID]
+    indicate(None, bytes.fromhex("0002"))
+    assert manager.state.temperature_unit == "F"
+    change = asyncio.create_task(manager.set_temperature_unit("C"))
+    try:
+        await drain()
+        assert peripheral.values[REGISTER2_UUID] == bytes(2)
+        await asyncio.wait_for(manager.async_stop_outputs(), 1)
+        assert peripheral.values[UUID_PUMP_NOTIFICATIONS] == bytes(2)
+        assert not change.done()
+        indicate(None, bytes(2))
+        await asyncio.wait_for(change, 1)
+        assert manager.state.temperature_unit == "C"
+    finally:
+        change.cancel()
+        await asyncio.gather(change, return_exceptions=True)
+
+
+@pytest.mark.parametrize("subscribe", [True, False])
+async def test_busy_unit_read_retries_without_blocking_stop(manager, peripheral, subscribe):
+    peripheral.values[UUID_PUMP_NOTIFICATIONS] = bytes.fromhex("2020")
+    if not subscribe:
+        peripheral.properties[REGISTER2_UUID] = ["read", "write"]
+    await connect_manager(manager)
+    busy = asyncio.Event()
+
+    async def read(uuid):
+        if uuid == REGISTER2_UUID and peripheral.values[UUID_PUMP_NOTIFICATIONS] != bytes(2):
+            busy.set()
+            raise BleakError("Register busy")
+        return await peripheral.read(uuid)
+
+    peripheral.read_gatt_char.side_effect = read
+    change = asyncio.create_task(manager.set_temperature_unit("F"))
+    commands = [change]
+    try:
+        await asyncio.wait_for(busy.wait(), 1)
+        target = asyncio.create_task(
+            manager.set_heater_temperature((350 - 32) * 5 / 9, use_device_unit=True)
+        )
+        commands.append(target)
+        await drain()
+        assert not target.done()
+        await asyncio.wait_for(manager.async_stop_outputs(), 1)
+        await asyncio.wait_for(asyncio.gather(*commands), 1)
+        assert manager.state.temperature_unit == "F"
+        assert manager.state.target_temperature == 176.7
+    finally:
+        for task in commands:
+            task.cancel()
+        await asyncio.gather(*commands, return_exceptions=True)
+
+
+@pytest.mark.parametrize("report", ["during_read", "between_reads", "none"])
+async def test_hung_unit_read_yields_to_stop_and_requires_fresh_status(
+    manager, peripheral, monkeypatch, report
+):
+    peripheral.values[UUID_PUMP_NOTIFICATIONS] = bytes.fromhex("2020")
+    await connect_manager(manager)
+    monkeypatch.setattr(
+        "custom_components.volcano_integration.bluetooth_coordinator.IO_TIMEOUT", 0.5
+    )
+    notify = peripheral.notification_callbacks[REGISTER2_UUID]
+    notify(None, bytes(2))
+    reading = asyncio.Event()
+
+    async def read(uuid):
+        if uuid == REGISTER2_UUID:
+            reading.set()
+            if report == "during_read":
+                notify(None, bytes.fromhex("0002"))
+            await asyncio.Future()
+        return await peripheral.read(uuid)
+
+    peripheral.read_gatt_char.side_effect = read
+    change = asyncio.create_task(manager.set_temperature_unit("C" if report == "none" else "F"))
+    try:
+        await asyncio.wait_for(reading.wait(), 1)
+        await asyncio.wait_for(manager.async_stop_outputs(), 1)
+        assert peripheral.values[UUID_PUMP_NOTIFICATIONS] == bytes(2)
+        if report == "none":
+            # The old C notification cannot confirm a write on a readable register.
+            assert not change.done()
+            with pytest.raises(HomeAssistantError, match="did not confirm"):
+                await change
+            assert manager.state.temperature_unit is None
+        else:
+            if report == "between_reads":
+                assert not change.done()
+                notify(None, bytes.fromhex("0002"))
+            await asyncio.wait_for(change, 1)
+            assert manager.state.temperature_unit == "F"
+        assert manager.connected
+    finally:
+        change.cancel()
+        await asyncio.gather(change, return_exceptions=True)
+
+
+@pytest.mark.parametrize("notify_only", [False, True])
+@pytest.mark.parametrize("failure", ["lost", "cancel", "matching"])
+async def test_notification_during_failed_unit_write_cannot_misround_queued_target(
+    manager, peripheral, notify_only, failure
+):
+    if notify_only:
+        peripheral.notify_only(REGISTER2_UUID)
+    await connect_manager(manager)
+    notify = peripheral.notification_callbacks[REGISTER2_UUID]
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def write(characteristic, data, **kwargs):
+        if characteristic.uuid != REGISTER2_UUID:
+            return await peripheral.write(characteristic, data, **kwargs)
+        # The peripheral can repeat the old unit while the write is in flight.
+        notify(None, bytes(2))
+        if failure == "lost":
+            notify(None, bytes(2))
+        await peripheral.write(characteristic, data, **kwargs)
+        if failure == "matching":
+            notify(None, peripheral.values[REGISTER2_UUID])
+        started.set()
+        await release.wait()
+        raise BleakError("Response lost")
+
+    peripheral.write_gatt_char.side_effect = write
+    change = asyncio.create_task(manager.set_temperature_unit("F"))
+    await asyncio.wait_for(started.wait(), 1)
+    celsius = (350 - 32) * 5 / 9
+    target = asyncio.create_task(manager.set_heater_temperature(celsius, use_device_unit=True))
+    await drain()
+    assert not target.done()
+    if failure == "cancel":
+        change.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError if failure == "cancel" else HomeAssistantError):
+        await change
+    if failure == "matching":
+        await target
+    else:
+        with pytest.raises(HomeAssistantError, match="unit is unknown"):
+            await target
+        peripheral.write_gatt_char.assert_awaited_once()
+        notify(None, peripheral.values[REGISTER2_UUID])
+        await manager.set_heater_temperature(celsius, use_device_unit=True)
+    assert peripheral.values[UUID_HEATER_SETPOINT] == (1767).to_bytes(4, "little")
+
+
+async def test_old_notification_and_interrupted_unit_readback_do_not_confirm_refusal(
+    manager, peripheral
+):
+    await connect_manager(manager)
+    reading = asyncio.Event()
+
+    async def write(characteristic, data, **kwargs):
+        if characteristic.uuid == REGISTER2_UUID:
+            peripheral.notification_callbacks[REGISTER2_UUID](None, bytes(2))
+        await peripheral.write(characteristic, data, **kwargs)
+
+    async def read(uuid):
+        if uuid == REGISTER2_UUID:
+            reading.set()
+            return bytes(2)
+        return await peripheral.read(uuid)
+
+    peripheral.write_gatt_char.side_effect = write
+    peripheral.read_gatt_char.side_effect = read
+    change = asyncio.create_task(manager.set_temperature_unit("F"))
+    await asyncio.wait_for(reading.wait(), 1)
+    change.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await change
+    assert manager.state.temperature_unit is manager.state.temperature_unit_fallback is None
+    with pytest.raises(HomeAssistantError, match="unit is unknown"):
+        await manager.set_heater_temperature((350 - 32) * 5 / 9, use_device_unit=True)
+    peripheral.write_gatt_char.assert_awaited_once()
+
+
+async def test_uncertain_unit_write_cannot_use_old_unit(manager, peripheral):
+    peripheral.notify_only(REGISTER2_UUID)
+    await connect_manager(manager)
+    peripheral.notification_callbacks[REGISTER2_UUID](None, bytes(2))
+
+    async def lost_response(characteristic, data, **kwargs):
+        await peripheral.write(characteristic, data, **kwargs)
+        raise BleakError("Response lost")
+
+    peripheral.write_gatt_char.side_effect = lost_response
+    with pytest.raises(HomeAssistantError):
+        await manager.set_temperature_unit("F")
+    assert manager.connected
+    assert peripheral.values[REGISTER2_UUID] == bytes.fromhex("0002")
+    await manager._read_temperature_unit()
+    with pytest.raises(HomeAssistantError, match="unit is unknown"):
+        await manager.set_heater_temperature(180, use_device_unit=True)
+    peripheral.write_gatt_char.assert_awaited_once()
+
+
+async def test_queued_unit_commands_do_not_follow_a_reconnect(manager, peripheral):
+    await connect_manager(manager)
+    async with manager._unit_lock:
+        change = asyncio.create_task(manager.set_temperature_unit("F"))
+        number = asyncio.create_task(manager.set_heater_temperature(180, use_device_unit=True))
+        await drain()
+        await manager.stop()
+        await connect_manager(manager)
+    for result in await asyncio.gather(change, number, return_exceptions=True):
+        assert isinstance(result, HomeAssistantError)
+    peripheral.write_gatt_char.assert_not_awaited()
+    assert manager.state.temperature_unit == "C"
 
 
 @pytest.mark.parametrize("payload", [None, b"\x02"])
 async def test_missing_or_malformed_unit_is_unknown(hass, integration, peripheral, payload):
     if payload is None:
-        original = peripheral.characteristic
-        peripheral.services.get_characteristic = lambda uuid: (
-            None if uuid == REGISTER2_UUID else original(uuid)
-        )
+        peripheral.properties[REGISTER2_UUID] = None
     else:
         peripheral.values[REGISTER2_UUID] = payload
     await connect_manager(integration)

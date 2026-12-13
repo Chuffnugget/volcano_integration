@@ -1,4 +1,4 @@
-"""Volcano wire format. Keep hardware assumptions separate from Home Assistant."""
+"""Encode and decode Volcano Bluetooth values."""
 
 import math
 from dataclasses import dataclass
@@ -7,8 +7,10 @@ from .const import (
     FAHRENHEIT_ENABLED_MASK,
     HEATER_ENABLED_MASK,
     MAX_BRIGHTNESS,
+    MAX_SHUTOFF_MINUTES,
     MAX_TEMP,
     MIN_BRIGHTNESS,
+    MIN_SHUTOFF_MINUTES,
     MIN_TEMP,
     PUMP_ENABLED_MASK,
     VIBRATION_BIT_MASK,
@@ -27,7 +29,7 @@ def decode_uint(data: bytes | bytearray, size: int = 2) -> int:
 
 
 def decode_reported_temperature(data: bytes | bytearray) -> float | None:
-    """Temperatures are unsigned tenths of a degree Celsius; the sentinel means no reading."""
+    """Convert tenths of a degree Celsius to a reading, or None below range."""
     value = decode_uint(data) / 10
     # The official app rejects Math.round(value) >= 6536. The Volcano reports
     # 0xFFFF once it cools below its 40 °C range, which isn't a broken link.
@@ -35,15 +37,25 @@ def decode_reported_temperature(data: bytes | bytearray) -> float | None:
 
 
 def decode_temperature(data: bytes | bytearray) -> float:
-    """A temperature that must be real, such as one that can complete a workflow."""
-    value = decode_reported_temperature(data)
-    if value is None:
-        raise ProtocolError("Device reported an invalid temperature sentinel")
+    """Keep tenths for Fahrenheit targets but reject impossible setpoints."""
+    value = decode_uint(data) / 10
+    if not MIN_TEMP <= value <= MAX_TEMP:
+        raise ProtocolError("Device reported an invalid temperature setpoint")
     return value
 
 
+def decode_shutoff_minutes(data: bytes | bytearray) -> int:
+    """The setting is expressed in seconds but must match whole minutes."""
+    minutes, seconds = divmod(decode_uint(data), 60)
+    if seconds:
+        raise ProtocolError("Auto shutoff is not a whole number of minutes")
+    if not MIN_SHUTOFF_MINUTES <= minutes <= MAX_SHUTOFF_MINUTES:
+        raise ProtocolError("Device reported an invalid auto shutoff time")
+    return minutes
+
+
 def decode_brightness(data: bytes | bytearray) -> int:
-    """Brightness is a uint16 percentage, not a single-byte register."""
+    """Decode brightness as an unsigned 16-bit percentage."""
     value = decode_uint(data)
     if not MIN_BRIGHTNESS <= value <= MAX_BRIGHTNESS:
         raise ProtocolError("Device reported invalid brightness")
@@ -61,7 +73,7 @@ def normalize_setpoint(value: float, unit: str = "C") -> int:
 
 
 def encode_temperature(value: float, unit: str = "C") -> bytes:
-    """Send a whole displayed degree as the nearest wire tenth of Celsius."""
+    """Round in the display unit, then encode in tenths of a degree Celsius."""
     # The official app writes a 32-bit setpoint, but reads a 16-bit value.
     whole = normalize_setpoint(value, unit)
     celsius = whole if unit == "C" else (whole - 32) * 5 / 9
@@ -108,11 +120,7 @@ def decode_status(data: bytes | bytearray) -> Status:
 
 
 def encode_vibration(enabled: bool) -> bytes:
-    """Register writes are bit commands, not replacement register values.
-
-    Bit 10 means vibration *disabled*. A 32-bit command contains the mask
-    and bit 16 to set it; leaving bit 16 clear clears the selected mask.
-    """
+    """Set bit 10 to disable vibration. Bit 16 selects a set or clear operation."""
     command = VIBRATION_BIT_MASK | (0 if enabled else 0x10000)
     return command.to_bytes(4, "little")
 

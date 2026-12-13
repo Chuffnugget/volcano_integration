@@ -1,9 +1,11 @@
-"""const.py - Volcano Integration for Home Assistant."""
+"""Volcano Bluetooth characteristics, control limits and timeouts."""
 
 DOMAIN = "volcano_integration"
 
 MIN_TEMP = 40
 MAX_TEMP = 230
+# Sanity limit for sensor data only. Leave room for overshoot above the setpoint.
+MAX_READING_CELSIUS = 300
 MIN_BRIGHTNESS = 0
 MAX_BRIGHTNESS = 100
 # S&B Web App v3.4.1: slider 30–360, Volcano writes minutes * 60.
@@ -18,24 +20,23 @@ RECONNECT_INTERVAL = 5
 MAX_RECONNECT_INTERVAL = 300
 IO_TIMEOUT = 10
 
-# Possible Bluetooth status strings
 BT_STATUS_DISCONNECTED = "DISCONNECTED"
 BT_STATUS_CONNECTING = "CONNECTING"
 BT_STATUS_CONNECTED = "CONNECTED"
 
-# Vibration Bitmask Constants
-VIBRATION_BIT_MASK = 0x0400  # Bit 10
+# Control register flags
+VIBRATION_BIT_MASK = 0x0400  # Set when vibration is disabled.
 HEATER_ENABLED_MASK = 0x0020
 PUMP_ENABLED_MASK = 0x2000
 FAHRENHEIT_ENABLED_MASK = 0x0200
 
-# Control Register UUIDs
+# Control registers
 REGISTER1_UUID = "1010000c-5354-4f52-5a26-4249434b454c"  # Heat/pump status
 UUID_PUMP_NOTIFICATIONS = REGISTER1_UUID
 REGISTER2_UUID = "1010000d-5354-4f52-5a26-4249434b454c"  # Temperature display unit
 REGISTER3_UUID = "1010000e-5354-4f52-5a26-4249434b454c"  # Vibration Control
 
-# UUIDs for GATT Characteristics
+# Temperature and output controls
 UUID_TEMP = "10110001-5354-4f52-5a26-4249434b454c"  # Current Temperature
 UUID_PUMP_ON = "10110013-5354-4f52-5a26-4249434b454c"
 UUID_PUMP_OFF = "10110014-5354-4f52-5a26-4249434b454c"
@@ -43,7 +44,7 @@ UUID_HEAT_ON = "1011000f-5354-4f52-5a26-4249434b454c"
 UUID_HEAT_OFF = "10110010-5354-4f52-5a26-4249434b454c"
 UUID_HEATER_SETPOINT = "10110003-5354-4f52-5a26-4249434b454c"
 
-# Static attributes
+# Device information and settings
 UUID_BLE_FIRMWARE_VERSION = "10100004-5354-4f52-5a26-4249434b454c"  # BLE Firmware Version
 UUID_SERIAL_NUMBER = "10100008-5354-4f52-5a26-4249434b454c"  # Serial Number
 UUID_FIRMWARE_VERSION = "10100003-5354-4f52-5a26-4249434b454c"  # Volcano Firmware Version

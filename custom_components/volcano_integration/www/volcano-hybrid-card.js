@@ -1,4 +1,3 @@
-/* Volcano Hybrid panel. Bundled locally; no framework, CDN, fonts or build step. */
 const DOMAIN = "volcano_integration";
 const HOLD_DELAY = 400;
 const HOLD_INTERVAL = 120;
@@ -50,12 +49,13 @@ const COLOURS = {
 };
 
 function cardConfig(config) {
-  const { temperature_unit, ...result } = config; // Retired card override: always follow the device.
+  // Ignore the unit override saved by older cards.
+  const { temperature_unit, ...result } = config;
   if (result.colors != null) {
     if (typeof result.colors !== "object" || Array.isArray(result.colors)) throw new Error("Colours must be a mapping of colour names to #RRGGBB values.");
     for (const [key, value] of Object.entries(result.colors)) {
       if (!Object.hasOwn(COLOURS, key) || typeof value !== "string" || !/^#[0-9a-f]{6}$/i.test(value)) {
-        throw new Error(`Invalid card colour: ${key}. Use a supported colour name and #RRGGBB value.`);
+        throw new Error(`Check the colour name “${key}” and use a #RRGGBB value.`);
       }
     }
     result.colors = { ...result.colors };
@@ -80,7 +80,7 @@ function cardConfig(config) {
       typeof item.entity !== "string" || !/^script\.[a-z0-9_]+$/.test(item.entity) ||
       (item.show !== undefined && typeof item.show !== "boolean") ||
       Object.keys(item).some(key => !["entity", "show"].includes(key)))) {
-      throw new Error("Script buttons must be a list of script entity/show mappings; show must be true or false.");
+      throw new Error("Each script button needs a script entity. If you set show, use true or false.");
     }
     if (new Set(result.script_buttons.map(item => item.entity)).size !== result.script_buttons.length) {
       throw new Error("Each script button must appear only once.");
@@ -119,18 +119,20 @@ function scriptButtons(config) {
 }
 
 const ROLES = {
-  current: ["sensor", "current_temperature"],
-  target: ["number", "heater_temperature_setpoint"],
-  heat: ["sensor", "heat_status"],
-  air: ["sensor", "pump_status"],
-  connection: ["sensor", "bt_status"],
+  current: ["sensor", "current_temperature", "Current Temperature"],
+  target: ["number", "heater_temperature_setpoint", "Heater Temperature Setpoint"],
+  heat: ["sensor", "heat_status", "Heat Status"],
+  air: ["sensor", "pump_status", "Pump Status"],
+  connection: ["sensor", "bt_status", "Bluetooth Status"],
 };
 const OPTIONAL_ROLES = {
+  heatOn: ["button", "heat_on_button"],
+  airOn: ["button", "pump_on_button"],
   brightness: ["number", "led_brightness_number"],
   shutoff: ["number", "auto_shutoff_minutes"],
   vibration: ["switch", "vibration"],
 };
-const SETTING_LABELS = { brightness: "brightness", shutoff: "auto shutoff", vibration: "vibration", outputs: "heat and air" };
+const SETTING_LABELS = { brightness: "brightness", shutoff: "auto shutoff", vibration: "vibration" };
 const SEGMENTS = ["abcedf", "bc", "abged", "abgcd", "fgbc", "afgcd", "afgecd", "abc", "abcdefg", "abfgcd"];
 const SEGMENT_PATHS = {
   a: "M7 2H27L31 6 27 10H7L3 6Z",
@@ -143,8 +145,8 @@ const SEGMENT_PATHS = {
 };
 
 function renderDigits(element, value) {
-  const text = Number.isFinite(value) ? String(Math.round(value)).padStart(3, " ") : "---";
-  const displayed = text.slice(-3);
+  const rounded = Math.round(value);
+  const displayed = Number.isFinite(value) && rounded >= 0 && rounded <= 999 ? String(rounded).padStart(3, " ") : "---";
   if (element.dataset.value === displayed) return;
   // Keep the SVG nodes alive during holds and incoming HA state updates.
   if (!element.childElementCount) {
@@ -164,22 +166,50 @@ function renderDigits(element, value) {
   element.dataset.value = displayed;
 }
 
-function unit(value) {
+function displayUnit(value) {
   return value === "°F" || value === "F" ? "F" : value === "°C" || value === "C" ? "C" : null;
+}
+
+function unit(value) {
+  return value === "K" ? "K" : displayUnit(value);
 }
 
 function convert(value, from, to) {
   if (!Number.isFinite(value) || !from || !to) return null;
-  return from === to ? value : to === "F" ? value * 9 / 5 + 32 : (value - 32) * 5 / 9;
+  if (from === to) return value;
+  const celsius = from === "K" ? value - 273.15 : from === "F" ? (value - 32) * 5 / 9 : value;
+  if (to === "K") return celsius + 273.15;
+  return to === "F" ? celsius * 9 / 5 + 32 : celsius;
 }
 
-function reading(state, to) {
+// Current readings can overshoot the target. Setpoints have stricter limits.
+function reading(state, to, min = 0, max = 300) {
   if (!state || ["unknown", "unavailable", ""].includes(state.state)) return null;
-  return convert(Number(state.state), unit(state.attributes.unit_of_measurement), to);
+  const value = Number(state.state);
+  const from = unit(state.attributes.unit_of_measurement);
+  const celsius = convert(value, from, "C");
+  if (celsius == null || celsius < min || celsius > max) return null;
+  return convert(value, from, to);
+}
+
+function targetReading(state, to) {
+  // HA reports Kelvin to one decimal place. A valid endpoint can round
+  // half a tenth outside the range, e.g. 313.15 K becomes 313.1 K.
+  if (state?.attributes?.unit_of_measurement === "K") {
+    const kelvin = Number(state.state);
+    if (kelvin < 313.1 || kelvin > 503.2) return null;
+    return convert(Math.max(40, Math.min(230, kelvin - 273.15)), "C", to);
+  }
+  return reading(state, to, 40, 230);
 }
 
 function isVolcano(device) {
   return device.identifiers?.some(([domain]) => domain === DOMAIN);
+}
+
+// Five decimal places distinguish every whole minute even when HA displays days.
+function durationDisplay(value) {
+  return Number(value.toFixed(5));
 }
 
 const STYLE = `
@@ -188,6 +218,7 @@ const STYLE = `
     border-radius:16px; box-shadow:0 3px 12px color-mix(in srgb,var(--shadow) 13.333333%,transparent); }
   .panel { position:relative; width:100%; isolation:isolate; background:linear-gradient(160deg,var(--panel_top),var(--panel_bottom)); }
   svg.face { display:block; width:100%; height:auto; }
+  .face, .adjuster { direction:ltr; }
   .key { fill:var(--button_background); stroke:var(--button_border); stroke-width:1.5; transition:fill .15s,stroke .15s; }
   .key.active { fill:var(--active_background); stroke:var(--active_border); }
   .key-label { fill:var(--button_text); font:700 17px Arial,sans-serif; letter-spacing:1px; text-anchor:middle; }
@@ -320,6 +351,9 @@ const STYLE = `
     margin-right:6px; border-radius:50%; background:currentColor; }
   .script-run.failed .script-state { color:var(--status_error); }
   @container(max-width:300px) { .script-grid { grid-template-columns:1fr; } }
+  @container(max-width:400px) {
+    .extras:has(.shutoff-row.converted:not([hidden])) .setting-tile { grid-column:1/-1; }
+  }
   @container(max-width:235px) { .setting-tile { grid-column:1/-1; } }
   @media(max-width:450px) { .extras { margin:0 12px 12px; padding:12px; gap:10px; }
     .extras-toggle { margin:0 12px 12px; width:calc(100% - 24px); } }
@@ -374,7 +408,6 @@ const PANEL = `
       <button class="target-edit" aria-label="Set target temperature" title="Tap to enter target temperature"></button>
       <span class="sr-only temperatures"></span>
     </div>
-    <p class="status" role="status" aria-live="polite"></p>
     <dialog class="temperature-dialog" aria-labelledby="temperature-entry-label">
       <form novalidate>
         <label id="temperature-entry-label" for="temperature-entry">Target temperature</label>
@@ -416,6 +449,7 @@ const PANEL = `
         <span class="stop-note setting-note"></span>
       </div>
     </div>
+    <p class="status" role="status" aria-live="polite"></p>
   </ha-card>
 `;
 
@@ -426,7 +460,6 @@ class VolcanoHybridCard extends HTMLElement {
     this.shadowRoot.innerHTML = `<style>${STYLE}</style>${PANEL}`;
     this._entities = {};
     this._generation = 0;
-    this._serviceCalls = new Set();
     this._scriptRequests = new Map();
     this._scriptErrors = new Map();
     this._scriptNodes = new Map();
@@ -448,25 +481,60 @@ class VolcanoHybridCard extends HTMLElement {
           if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) this._stopHold();
         });
         button.addEventListener("contextmenu", event => event.preventDefault());
-        // Pointer presses act on down; ignore their follow-up click. Keyboard
-        // and assistive-technology clicks still make one normal adjustment.
+        // Pointer presses already ran on pointerdown. Keep keyboard and screen reader clicks.
         button.addEventListener("click", event => { if (event.detail === 0) this._adjustTemperature(action); });
       } else {
-        button.addEventListener("click", () => this._action(action));
+        const intent = () => action === "power" ? this._powerAction() : this._state(action)?.state;
+        this._bindPress(button, intent, () => this._action(action));
       }
     }
     this._bindExtraControls();
   }
 
+  _bindPress(button, intent, activate) {
+    // A press belongs to the device and action shown when it started.
+    let pointer, keyboard;
+    const snapshot = () => ({ device: this._config?.device, connection: this._connection, intent: intent() });
+    button.addEventListener("pointerdown", () => { pointer = snapshot(); });
+    button.addEventListener("pointercancel", () => { pointer = null; });
+    button.addEventListener("keydown", event => {
+      if (event.key !== " " && event.key !== "Enter") return;
+      if (event.repeat) event.preventDefault();
+      else keyboard = snapshot();
+    });
+    button.addEventListener("blur", () => { keyboard = null; });
+    button.addEventListener("click", event => {
+      const press = event.detail ? pointer : keyboard;
+      pointer = keyboard = null;
+      if (press && (press.device !== this._config?.device || press.connection !== this._connection || press.intent !== intent())) return;
+      activate();
+    });
+  }
+
   _bindExtraControls() {
     const root = this.shadowRoot;
-    root.querySelector(".target-edit").addEventListener("click", () => this._openTemperatureEntry());
+    this._bindPress(root.querySelector(".target-edit"), () => this._unit(), () => this._openTemperatureEntry());
     const dialog = root.querySelector(".temperature-dialog");
     dialog.addEventListener("close", () => { if (!dialog.open) this._temperatureDraft = null; });
     dialog.querySelector("form").addEventListener("submit", event => { event.preventDefault(); this._submitTemperatureEntry(); });
     root.querySelector(".temperature-cancel").addEventListener("click", () => this._closeTemperatureEntry());
     root.querySelector(".extras-toggle").addEventListener("click", () => { this._extrasExpanded = !this._extrasExpanded; this._renderExtras(); });
+    const shutoff = root.querySelector("#shutoff");
     const brightness = root.querySelector("#brightness");
+    // Returning to the original value skips change. A real drag commits after pointerup.
+    let initialBrightness;
+    const discardBrightness = () => {
+      this._brightnessDraft = null;
+      this._renderExtras();
+    };
+    brightness.addEventListener("pointerdown", () => {
+      shutoff.blur();
+      initialBrightness = brightness.value;
+    });
+    brightness.addEventListener("pointerup", () => {
+      if (this._brightnessDraft === initialBrightness) discardBrightness();
+    });
+    brightness.addEventListener("pointercancel", discardBrightness);
     brightness.addEventListener("input", () => {
       this._brightnessDraft = brightness.value;
       root.querySelector(".brightness-value").textContent = `${brightness.value}%`;
@@ -477,25 +545,39 @@ class VolcanoHybridCard extends HTMLElement {
       this._setSetting("brightness", brightness.value);
     });
     for (const [key, delta] of [["decrease", -1], ["increase", 1]]) {
-      root.querySelector(`.brightness-${key}`).addEventListener("click", () => {
+      this._bindPress(root.querySelector(`.brightness-${key}`), () => this._entities.brightness, () => {
         const setting = this._numberSetting("brightness");
         if (setting) this._setSetting("brightness", setting.value + delta * setting.step);
       });
     }
-    const shutoff = root.querySelector("#shutoff");
     shutoff.addEventListener("input", () => {
       this._shutoffDraft = shutoff.value;
       shutoff.style.width = `${Math.max(3, shutoff.value.length)}ch`;
     });
     shutoff.addEventListener("change", () => { this._shutoffDraft = null; this._setSetting("shutoff", shutoff.value); });
-    shutoff.addEventListener("keydown", event => { if (event.key === "Enter") shutoff.blur(); });
-    root.querySelector(".vibration-toggle").addEventListener("click", () => this._setSetting("vibration", this._state("vibration")?.state !== "on"));
-    root.querySelector(".stop-all").addEventListener("click", () => this._stopAll());
+    shutoff.addEventListener("blur", () => {
+      if (this._shutoffDraft == null) return;
+      this._shutoffDraft = null;
+      this._renderExtras();
+    });
+    shutoff.addEventListener("keydown", event => {
+      if (event.key === "Enter") shutoff.blur();
+      if (shutoff.step !== "any" || !["ArrowUp", "ArrowDown"].includes(event.key)) return;
+      event.preventDefault();
+      const setting = this._numberSetting("shutoff");
+      if (!setting || !Number.isFinite(shutoff.valueAsNumber)) return;
+      const steps = Math.round((shutoff.valueAsNumber - setting.min) / setting.step);
+      const next = setting.min + (steps + (event.key === "ArrowUp" ? 1 : -1)) * setting.step;
+      this._shutoffDraft = null;
+      this._setSetting("shutoff", Math.max(setting.min, Math.min(setting.max, next)));
+    });
+    this._bindPress(root.querySelector(".vibration-toggle"), () => this._state("vibration")?.state,
+      () => this._setSetting("vibration", this._state("vibration")?.state !== "on"));
+    this._bindPress(root.querySelector(".stop-all"), () => this._config.stop_all_entities?.join(), () => this._stopAll());
   }
 
   static async getConfigElement() {
-    // HA lazy-loads ha-form. Load its own button editor before using the form,
-    // including when this is the first card editor opened after a fresh login.
+    // HA loads ha-form lazily through its built-in card editors.
     if (!customElements.get("ha-form")) {
       const helpers = await window.loadCardHelpers();
       const button = await helpers.createCardElement({ type: "button" });
@@ -517,7 +599,8 @@ class VolcanoHybridCard extends HTMLElement {
   setConfig(config) {
     if (config.device != null && typeof config.device !== "string") throw new Error("Select one Volcano device.");
     const nextConfig = cardConfig(config);
-    this._resetActions();
+    this._resetActions({ device: nextConfig.device ?? null });
+    if (this._config?.device !== nextConfig.device) this._error = "";
     if (this._config?.device !== nextConfig.device || this._config?.collapse_extras !== nextConfig.collapse_extras) {
       this._extrasExpanded = !nextConfig.collapse_extras;
     }
@@ -528,9 +611,6 @@ class VolcanoHybridCard extends HTMLElement {
     this._entities = {};
     this._loading = false;
     this._registryError = "";
-    this._error = "";
-    this._pending = null;
-    clearTimeout(this._confirmationTimer);
     this._resolve();
     this._render();
   }
@@ -564,7 +644,6 @@ class VolcanoHybridCard extends HTMLElement {
   _subscribe() {
     if (!this._hass?.connection || this._subscription) return;
     const connection = this._hass.connection;
-    // A promise also marks subscription-in-progress, preventing duplicate listeners.
     const subscription = connection.subscribeEvents(() => this._resolve(), "entity_registry_updated");
     this._subscription = subscription;
     subscription.then(unsubscribe => {
@@ -587,36 +666,73 @@ class VolcanoHybridCard extends HTMLElement {
       const registry = await this._hass.callWS({ type: "config/entity_registry/list" });
       if (generation !== this._generation) return;
       const entries = registry.filter(entry => entry.device_id === this._config.device && entry.platform === DOMAIN && !entry.disabled_by);
-      this._entities = Object.fromEntries(Object.entries({ ...ROLES, ...OPTIONAL_ROLES }).map(([role, [domain, key]]) => [role,
-        entries.find(entry => entry.entity_id.startsWith(`${domain}.`) && entry.unique_id?.startsWith(`volcano_${key}_`))?.entity_id,
-      ]));
+      const missing = [];
+      const timer = this._entities.shutoff;
+      this._entities = Object.fromEntries(Object.entries({ ...ROLES, ...OPTIONAL_ROLES }).map(([role, [domain, key, label]]) => {
+        const entity = entries.find(entry => entry.entity_id.startsWith(`${domain}.`) && entry.unique_id?.startsWith(`volcano_${key}_`));
+        if (label && !entity) missing.push(label);
+        return [role, entity?.entity_id];
+      }));
+      if (this._savingShutoff() && timer !== this._entities.shutoff) {
+        this._resetActions();
+        this._error = "Auto shutoff control changed. Check the settings and try again.";
+      }
+      // Follow renames and disabled sensors only for the device being stopped.
+      if (this._stopping?.device === this._config.device) this._stopping.entities = this._entities;
+      this._missingControls = "";
+      if (missing.length === Object.keys(ROLES).length) {
+        this._missingControls = "No controls found. Select your Volcano Hybrid in the card editor and enable its entities on the device page.";
+      } else if (missing.length) {
+        const names = new Intl.ListFormat("en-GB").format(missing);
+        this._missingControls = `Check that ${names} ${missing.length === 1 ? "is" : "are"} enabled on the Volcano’s device page.`;
+      }
       this._registryError = "";
     } catch (error) {
       if (generation !== this._generation) return;
-      this._registryError = `Could not load device controls: ${error.message || "connection unavailable"}. Tap power to retry.`;
+      this._registryError = `Could not load device controls (${error.message || "connection unavailable"}). Tap power to retry.`;
     } finally {
       if (generation === this._generation) { this._loading = false; this._render(); }
     }
   }
 
   _state(role) { return this._hass?.states[this._entities[role]]; }
-  _deviceUnit() { return unit(this._state("current")?.attributes.device_temperature_unit) || unit(this._state("target")?.attributes.device_temperature_unit); }
-  _unit() { return this._deviceUnit() || unit(this._state("target")?.attributes.temperature_unit_fallback); }
+  _deviceUnit() { return displayUnit(this._state("current")?.attributes.device_temperature_unit) || displayUnit(this._state("target")?.attributes.device_temperature_unit); }
+  _unit() { return this._deviceUnit() || displayUnit(this._state("target")?.attributes.temperature_unit_fallback); }
   _connected() { return this._state("connection")?.state === "CONNECTED"; }
   _connecting() {
     const connection = this._state("connection");
     return !this._connected() && (connection?.state === "CONNECTING" || connection?.attributes?.connection_requested === true);
   }
-  _known(role) { return ["ON", "OFF"].includes(this._state(role)?.state); }
+  _canToggle(role) {
+    const state = this._state(role)?.state;
+    // An unused HA button has state "unknown". Only a start needs the ON button.
+    const start = this._state(`${role}On`);
+    return state === "ON" || (state === "OFF" && Boolean(start) && start.state !== "unavailable");
+  }
+  _powerAction() {
+    if (this._registryError) return "retry";
+    return this._connected() || this._connecting() ? "disconnect" : "connect";
+  }
+
+  _actionBlocked(action) {
+    // A timer edit saves on blur, between pointerdown and click. Keep shutdown
+    // controls available during setting writes, but never repeat an output command.
+    if (this._stopping || this._commandToken?.action) return true;
+    if (action === "power") return this._busy && this._powerAction() !== "disconnect";
+    if (["heat", "air"].includes(this._pending?.role)) return true;
+    return this._state(action)?.state !== "ON" && Boolean(this._busy || this._pending || this._targetRequest);
+  }
 
   _startHold(event, action) {
     const button = event.currentTarget;
     if (event.button !== 0 || !event.isPrimary || button.disabled || this._hold) return;
+    const context = this._temperatureContext();
+    if (!context) return;
     event.preventDefault();
     button.focus({ preventScroll: true });
     button.setPointerCapture(event.pointerId);
     this._lastTargetSend = null;
-    const hold = this._hold = { button, pointerId: event.pointerId, started: performance.now() };
+    const hold = this._hold = { button, pointerId: event.pointerId, started: performance.now(), context };
     const repeat = () => {
       if (this._hold !== hold) return;
       this._adjustTemperature(action);
@@ -652,14 +768,25 @@ class VolcanoHybridCard extends HTMLElement {
     }
   }
 
-  _resetActions() {
+  _cancelSettings(keepOutputs = true) {
+    this._queuedSetting = null;
+    this._cancelTemperature();
+    if (!keepOutputs || !["heat", "air"].includes(this._pending?.role)) {
+      clearTimeout(this._confirmationTimer);
+      this._pending = null;
+    }
+  }
+
+  _resetActions({ device = this._config?.device, stopping = false } = {}) {
     this._closeTemperatureEntry();
     this._scriptErrors.clear();
     this._brightnessDraft = null;
     this._shutoffDraft = null;
-    this._cancelTemperature();
-    clearTimeout(this._confirmationTimer);
-    this._pending = null;
+    // Stop all supersedes heat and air. Ordinary edits leave HA commands in flight.
+    const keepOutputs = !stopping && device === this._config?.device;
+    this._cancelSettings(keepOutputs);
+    const token = this._commandToken;
+    if (token?.action && token.device === device && (keepOutputs || token.action === "power")) return;
     this._commandToken = null;
     this._busy = false;
   }
@@ -670,7 +797,7 @@ class VolcanoHybridCard extends HTMLElement {
     const sourceUnit = unit(state?.attributes.unit_of_measurement);
     const { min, max } = state?.attributes || {};
     if (!this.isConnected || !this._connected() || !this._config?.device || this._registryError ||
-        reading(state, displayUnit) == null || !Number.isFinite(min) || !Number.isFinite(max) || min > max) return null;
+        targetReading(state, displayUnit) == null || !Number.isFinite(min) || !Number.isFinite(max) || min > max) return null;
     return { device: this._config.device, entity: this._entities.target, displayUnit, sourceUnit, min, max };
   }
 
@@ -679,8 +806,19 @@ class VolcanoHybridCard extends HTMLElement {
     return context && Object.entries(context).every(([key, value]) => request[key] === value);
   }
 
+  // Leaving the timer field starts a save before the next control receives its click.
+  _savingShutoff() {
+    return this._commandToken?.role === "shutoff" || this._pending?.role === "shutoff";
+  }
+
+  _settingsBlocked() {
+    return Boolean(this._registryError || this._stopping || this._queuedSetting || this._targetRequest ||
+      (!this._savingShutoff() && (this._busy || this._pending)));
+  }
+
   _temperatureBlocked() {
-    return Boolean(this._stopping || (this._busy && !this._targetRequest) || (this._pending && this._pending.role !== "target"));
+    return Boolean(this._stopping || this._queuedSetting || (!this._savingShutoff() &&
+      ((this._busy && !this._targetRequest) || (this._pending && this._pending.role !== "target"))));
   }
 
   _temperatureLimits(context) {
@@ -705,7 +843,7 @@ class VolcanoHybridCard extends HTMLElement {
   _adjustTemperature(action) {
     const context = this._temperatureContext();
     if (!context || this._temperatureBlocked()) return;
-    const target = this._targetRequest?.value ?? Math.round(reading(this._state("target"), context.displayUnit));
+    const target = this._targetRequest?.value ?? Math.round(targetReading(this._state("target"), context.displayUnit));
     const { min, max } = this._temperatureLimits(context);
     const value = Math.max(min, Math.min(max, target + (action === "increase" ? 1 : -1)));
     if (value !== target) this._setTarget(value);
@@ -718,7 +856,7 @@ class VolcanoHybridCard extends HTMLElement {
     this._temperatureDraft = context;
     const root = this.shadowRoot, { min, max } = this._temperatureLimits(context);
     const input = root.querySelector("#temperature-entry");
-    Object.assign(input, { min, max, value: this._targetRequest?.value ?? Math.round(reading(this._state("target"), context.displayUnit)) });
+    Object.assign(input, { min, max, value: this._targetRequest?.value ?? Math.round(targetReading(this._state("target"), context.displayUnit)) });
     root.querySelector(".temperature-entry-unit").textContent = `°${context.displayUnit}`;
     root.querySelector(".temperature-entry-range").textContent = `${min}–${max} °${context.displayUnit} · whole degrees`;
     root.querySelector(".temperature-entry-error").textContent = "";
@@ -749,8 +887,7 @@ class VolcanoHybridCard extends HTMLElement {
     this._pending = confirmation;
     this._confirmationTimer = setTimeout(() => {
       if (this._pending !== confirmation) return;
-      this._pending = null;
-      this._cancelTemperature();
+      this._cancelSettings(false);
       this._error = "No status confirmation yet. Check the device before trying again.";
       this._render();
     }, 5000);
@@ -759,13 +896,12 @@ class VolcanoHybridCard extends HTMLElement {
   async _sendTemperature() {
     const request = this._targetRequest;
     if (!request || this._stopping || this._busy || this._pending || !this._validTargetRequest(request)) return;
-    if (Math.round(reading(this._state("target"), request.displayUnit)) === request.value) {
+    if (Math.round(targetReading(this._state("target"), request.displayUnit)) === request.value) {
       this._targetRequest = null;
       this._render();
       return;
     }
-    // Preview every step, but coalesce held repeats to avoid flooding HA and BLE.
-    // Taps and the final value on release still send immediately.
+    // Limit Bluetooth writes during a hold, but send taps and the final value immediately.
     const delay = this._hold && this._lastTargetSend != null
       ? HOLD_SEND_INTERVAL - (performance.now() - this._lastTargetSend) : 0;
     if (delay > 0) {
@@ -785,11 +921,12 @@ class VolcanoHybridCard extends HTMLElement {
     this._busyMessage = "Sending…";
     this._render();
     try {
-      await this._callService("number", "set_value", { entity_id: request.entity, value });
+      await this._hass.callService("number", "set_value", { entity_id: request.entity, value });
       if (this._commandToken !== token || this._targetRequest !== request || !this._validTargetRequest(request)) return;
       this._waitForConfirmation({ role: "target", expected: value });
     } catch (error) {
-      if (this._commandToken === token && this._targetRequest === request) {
+      // HA can publish an unknown target and clear the draft before rejecting the call.
+      if (this._commandToken === token && this._entities.target === request.entity && this._config.device === request.device) {
         this._cancelTemperature();
         this._error = error.message || "Command failed. Check the Bluetooth connection.";
       }
@@ -805,7 +942,11 @@ class VolcanoHybridCard extends HTMLElement {
   _render() {
     if (!this._config) return;
     const stop = this._stopping;
-    if (stop?.confirming && ["heat", "air"].every(role => this._hass?.states[stop.entities[role]]?.state === "OFF")) {
+    // The backend verified both outputs. Disconnected sensors can go unavailable before the reply.
+    if (stop?.confirming && ["heat", "air"].every(role => {
+      const state = this._hass?.states[stop.entities[role]]?.state;
+      return state == null || state === "OFF" || state === "unavailable";
+    })) {
       clearTimeout(stop.timer);
       this._stopping = null;
     }
@@ -816,20 +957,25 @@ class VolcanoHybridCard extends HTMLElement {
       this._error = "Temperature settings or connection changed. Tap the target to enter it again.";
     }
     const current = connected ? reading(this._state("current"), displayUnit) : null;
-    if (this._targetRequest && !this._validTargetRequest(this._targetRequest)) this._cancelTemperature();
-    const target = connected ? this._targetRequest?.value ?? reading(this._state("target"), displayUnit) : null;
+    // A fast confirmation clears the request while the button is still held.
+    const activeTarget = this._hold?.context ?? this._targetRequest;
+    if (activeTarget && !this._validTargetRequest(activeTarget)) this._cancelTemperature();
+    const target = connected ? this._targetRequest?.value ?? targetReading(this._state("target"), displayUnit) : null;
     const pendingState = this._pending?.role === "shutoff" ? this._numberSetting("shutoff")?.value
       : this._pending && this._state(this._pending.role)?.state;
     const tolerance = this._pending?.role === "target" ? 0.11
       : Math.min(0.11, (this._numberSetting(this._pending?.role)?.step ?? 0) / 2);
-    const confirmed = this._pending?.role === "outputs"
-      ? this._state("heat")?.state === "OFF" && this._state("air")?.state === "OFF"
-      : ["target", "brightness", "shutoff"].includes(this._pending?.role)
-        ? pendingState != null && pendingState !== "" && Number.isFinite(Number(pendingState)) && Math.abs(Number(pendingState) - this._pending.expected) < tolerance
-        : this._pending && pendingState === this._pending.expected;
-    if (confirmed || !connected) {
+    const confirmed = ["target", "brightness", "shutoff"].includes(this._pending?.role)
+      ? pendingState != null && pendingState !== "" && Number.isFinite(Number(pendingState)) && Math.abs(Number(pendingState) - this._pending.expected) < tolerance
+      : this._pending && pendingState === this._pending.expected;
+    const next = this._queuedSetting;
+    if (next && (!connected || this._registryError || this._entities[next.role] !== next.entity ||
+        this._state(next.role)?.state !== next.state)) this._queuedSetting = null;
+    const followUp = confirmed && this._pending.role === "shutoff" && this._queuedSetting;
+    if (confirmed || (!connected && this.isConnected && !this._loading)) {
       clearTimeout(this._confirmationTimer);
       this._pending = null;
+      this._queuedSetting = null;
     }
     const root = this.shadowRoot;
     root.querySelector(".panel").classList.toggle("offline", !connected);
@@ -847,47 +993,41 @@ class VolcanoHybridCard extends HTMLElement {
       root.querySelector(`.${role}-icon`).classList.toggle("active", active);
       const button = root.querySelector(`button.${role}`);
       button.setAttribute("aria-pressed", String(active));
-      button.disabled = !connected || !this._known(role) || Boolean(this._stopping || this._busy || this._pending || this._targetRequest);
+      button.disabled = !connected || !this._canToggle(role) || Boolean(this._registryError) || this._actionBlocked(role);
     }
-    const attrs = this._state("target")?.attributes;
-    const min = convert(attrs?.min, unit(attrs?.unit_of_measurement), displayUnit);
-    const max = convert(attrs?.max, unit(attrs?.unit_of_measurement), displayUnit);
-    const blocked = this._temperatureBlocked();
-    root.querySelector(".target-edit").disabled = !this._temperatureContext() || blocked;
-    root.querySelector(".decrease").disabled = !connected || target == null || min == null || target <= min || Boolean(blocked);
-    root.querySelector(".increase").disabled = !connected || target == null || max == null || target >= max || Boolean(blocked);
+    const context = this._temperatureContext();
+    const limits = context && this._temperatureLimits(context);
+    const blocked = !limits || this._temperatureBlocked();
+    root.querySelector(".target-edit").disabled = blocked;
+    root.querySelector(".decrease").disabled = blocked || Math.round(target) <= limits.min;
+    root.querySelector(".increase").disabled = blocked || Math.round(target) >= limits.max;
     if (this._hold?.button.disabled) this._stopHold();
     const power = root.querySelector("button.power");
     const connecting = this._connecting();
-    const powerLabel = connected ? "Turn off heat and air, then disconnect Bluetooth" : connecting ? "Cancel Bluetooth connection" : "Connect Bluetooth";
+    const powerLabel = this._registryError ? "Retry loading device controls"
+      : connected ? "Turn off heat and air, then disconnect Bluetooth" : connecting ? "Cancel Bluetooth connection" : "Connect Bluetooth";
     power.setAttribute("aria-label", powerLabel);
     power.title = powerLabel;
-    power.disabled = !this._config.device || Boolean(this._stopping || this._busy) || (!this._entities.connection && !this._registryError);
+    power.disabled = !this._config.device || this._actionBlocked("power") || (!this._entities.connection && !this._registryError);
     let status = "";
     if (!this._config.device) status = "Select your Volcano device in the card editor.";
-    else if (this._registryError) status = this._registryError;
-    else if (this._loading) status = "Finding device controls…";
-    else if (Object.keys(ROLES).some(role => !this._entities[role])) status = "Device controls are missing. Select a Volcano Hybrid and enable its temperature, heat, air and Bluetooth entities.";
     else if (this._stopping) status = this._stopping.confirming ? "Waiting for heat and air status…" : "Stopping…";
-    else if (this._error) status = this._error;
+    else if (this._error || this._registryError) status = [this._error, this._registryError].filter(Boolean).join(" ");
     else if (this._targetRequest) status = `Setting target to ${this._targetRequest.value} °${this._targetRequest.displayUnit}…`;
     else if (this._busy) status = this._busyMessage;
     else if (this._pending) status = `Waiting for ${this._pending.role === "target" ? "target temperature" : SETTING_LABELS[this._pending.role] || this._pending.role} status…`;
+    else if (this._loading) status = "Finding device controls…";
     else if (connecting) status = "Connecting… Tap power to cancel.";
-    else if (!connected) status = "Bluetooth disconnected · Tap power to connect";
+    else if (!connected && this._entities.connection) status = ["Bluetooth disconnected · Tap power to connect", this._missingControls].filter(Boolean).join(" · ");
+    else if (this._missingControls) status = this._missingControls;
     else if (!displayUnit) status = "Device temperature unit unavailable. Reconnect the Volcano to read its setting.";
-    else if (!this._deviceUnit()) status = "Device unit not reported; using °C.";
+    else if (!this._deviceUnit()) status = "Using °C until the Volcano reports its unit.";
     const statusElement = root.querySelector(".status");
     statusElement.textContent = status;
     statusElement.classList.toggle("error", Boolean(this._error || this._registryError));
     this._renderExtras();
+    if (followUp && this.isConnected) this._setSetting(followUp.role, followUp.rawValue);
     if (this._targetRequest && !this._busy && !this._pending) queueMicrotask(() => this._sendTemperature());
-  }
-
-  async _callService(domain, service, data, hass = this._hass) {
-    const call = hass.callService(domain, service, data);
-    this._serviceCalls.add(call);
-    try { return await call; } finally { this._serviceCalls.delete(call); }
   }
 
   _numberSetting(role) {
@@ -896,13 +1036,23 @@ class VolcanoHybridCard extends HTMLElement {
     const { unit_of_measurement = "" } = state.attributes;
     let { min, max, step = 1 } = state.attributes;
     let value = Number(state.state);
+    let minutes;
+    // HA can round the displayed duration. Native minutes preserve each one-minute step.
     if (role === "shutoff" && state.attributes.native_unit_of_measurement === "min") {
-      const factor = { "µs": 60000000, ms: 60000, s: 60, min: 1, h: 1 / 60, d: 1 / 1440 }[unit_of_measurement];
+      const factor = { "μs": 60000000, "µs": 60000000, ms: 60000, s: 60, min: 1, h: 1 / 60, d: 1 / 1440 }[unit_of_measurement];
       const native = ["native_value", "native_min_value", "native_max_value", "native_step"].map(key => state.attributes[key]);
-      if (factor && native.every(Number.isFinite)) [value, min, max, step] = native.map(number => number * factor);
+      if (factor && native.every(Number.isFinite)) {
+        [value, min, max, step] = native.map(number => number * factor);
+        if (factor !== 1) minutes = native[0];
+      }
     }
     if (![value, min, max, step].every(Number.isFinite) || min > max || step <= 0) return null;
-    return { value, min, max, step, unit: unit_of_measurement };
+    if (value < min || value > max) return null;
+    if (role === "shutoff") {
+      const steps = (value - min) / step;
+      if (Math.abs(steps - Math.round(steps)) > 0.0001) return null;
+    }
+    return { value, min, max, step, unit: unit_of_measurement, minutes };
   }
 
   _setBrightnessFill(slider) {
@@ -913,7 +1063,7 @@ class VolcanoHybridCard extends HTMLElement {
 
   _renderExtras() {
     const root = this.shadowRoot;
-    const busy = Boolean(this._stopping || this._busy || this._pending || this._targetRequest);
+    const busy = this._settingsBlocked();
     const hasExtras = Object.keys(EXTRA_OPTIONS).some(key => this._config[key]);
     const expanded = !this._config.collapse_extras || this._extrasExpanded;
     root.querySelector(".extras").hidden = !hasExtras || !expanded;
@@ -939,15 +1089,24 @@ class VolcanoHybridCard extends HTMLElement {
     root.querySelector(".brightness-increase").disabled = !brightness || busy || brightness.value >= brightness.max;
     const shutoff = this._numberSetting("shutoff");
     const input = root.querySelector("#shutoff");
-    if (!shutoff || busy) this._shutoffDraft = null;
-    if (shutoff) Object.assign(input, { min: shutoff.min, max: shutoff.max, step: shutoff.step });
-    input.value = this._shutoffDraft ?? shutoff?.value ?? "";
+    const timerBusy = busy || this._savingShutoff();
+    if (!shutoff || timerBusy) this._shutoffDraft = null;
+    const converted = shutoff?.minutes != null;
+    root.querySelector(".shutoff-row").classList.toggle("converted", converted);
+    const shown = converted ? durationDisplay(shutoff.value) : shutoff?.value;
+    if (shutoff) {
+      // A rounded fraction is off the browser's step grid. Keep arrow keys on whole minutes.
+      const min = converted ? durationDisplay(shutoff.min) : shutoff.min;
+      const step = shown !== shutoff.value || min !== shutoff.min ? "any" : shutoff.step;
+      Object.assign(input, { min, max: shutoff.max, step });
+    }
+    input.value = this._shutoffDraft ?? shown ?? "";
     input.style.width = `${Math.max(3, input.value.length)}ch`;
-    input.disabled = !shutoff || busy;
+    input.disabled = !shutoff || timerBusy;
     root.querySelector(".shutoff-unit").textContent = shutoff?.unit || "";
-    input.title = shutoff ? `${shutoff.min}–${shutoff.max} ${shutoff.unit}` : "Unavailable";
-    root.querySelector(".shutoff-note").hidden = Boolean(shutoff);
-    root.querySelector(".shutoff-note").textContent = shutoff ? "" : "Unavailable";
+    input.title = shutoff ? `${input.min}–${input.max} ${shutoff.unit}` : "Unavailable";
+    root.querySelector(".shutoff-note").hidden = Boolean(shutoff) && !converted;
+    root.querySelector(".shutoff-note").textContent = converted ? `${shutoff.minutes} min` : shutoff ? "" : "Unavailable";
     const vibration = this._connected() && ["on", "off"].includes(this._state("vibration")?.state);
     const toggle = root.querySelector(".vibration-toggle");
     const on = vibration && this._state("vibration").state === "on";
@@ -957,7 +1116,7 @@ class VolcanoHybridCard extends HTMLElement {
     root.querySelector(".vibration-note").hidden = Boolean(vibration);
     root.querySelector(".vibration-note").textContent = vibration ? "" : "Unavailable";
     const selected = this._config.stop_all_entities || [];
-    root.querySelector(".stop-all").disabled = !this._config.device || Boolean(this._stopping) || (!this._connected() && !selected.length);
+    root.querySelector(".stop-all").disabled = !this._canStopAll();
     const scripts = selected.filter(id => id.startsWith("script.")).length;
     const automations = selected.length - scripts;
     const targets = [];
@@ -993,7 +1152,7 @@ class VolcanoHybridCard extends HTMLElement {
         button = document.createElement("button");
         button.type = "button"; button.className = "script-run"; button.dataset.entity = entity;
         button.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 4.5v15l12-7.5Z"/></svg><span class="script-copy"><span class="script-name"></span><span class="script-state" aria-live="polite"></span></span>';
-        button.addEventListener("click", () => {
+        this._bindPress(button, () => this._scriptRunning(entity), () => {
           if (this._scriptRunning(entity)) this._stopScript(entity);
           else this._runScript(entity);
         });
@@ -1049,15 +1208,14 @@ class VolcanoHybridCard extends HTMLElement {
     this._scriptRequests.set(entity, request); this._scriptErrors.delete(entity);
     this._renderScripts();
     try {
-      // turn_on starts without waiting for the script to finish. turn_off
-      // cancels its current and queued runs; the script remains runnable.
-      await this._callService("script", stop ? "turn_off" : "turn_on", { entity_id: entity });
+      // script.turn_on returns without waiting for the script to finish.
+      await this._hass.callService("script", stop ? "turn_off" : "turn_on", { entity_id: entity });
       if (this._scriptRequests.get(entity) !== request) return;
       request.acknowledged = true;
       request.timer = setTimeout(() => {
         if (this._scriptRequests.get(entity) !== request) return;
         this._scriptRequests.delete(entity);
-        this._scriptErrors.set(entity, { stop, lastTriggered: request.lastTriggered, message: `${stop ? "Stop" : "Start"} sent; status not confirmed.` });
+        this._scriptErrors.set(entity, { stop, lastTriggered: request.lastTriggered, message: `Could not confirm the script ${stop ? "stopped" : "started"}.` });
         this._renderScripts();
       }, 5000);
     } catch (error) {
@@ -1078,14 +1236,14 @@ class VolcanoHybridCard extends HTMLElement {
     this.shadowRoot.querySelector(".presets-empty").hidden = Boolean(selected.length);
     const displayUnit = this._unit(), context = this._temperatureContext();
     const limits = context && this._temperatureLimits(context);
-    const target = this._targetRequest?.value ?? reading(this._state("target"), displayUnit);
+    const target = this._targetRequest?.value ?? targetReading(this._state("target"), displayUnit);
     selected.forEach((preset, index) => {
       let button = this._presetNodes.get(preset.temperature);
       if (!button) {
         button = document.createElement("button"); button.type = "button";
         button.className = "temperature-preset"; button.dataset.celsius = String(preset.temperature);
         button.innerHTML = '<span class="preset-name"></span><span class="preset-value"></span>';
-        button.addEventListener("click", () => {
+        this._bindPress(button, () => this._unit(), () => {
           if (!this._config.show_temperature_presets || !temperaturePresets(this._config).some(item => item.temperature === preset.temperature && item.show)) return;
           const unit = this._unit();
           if (unit) this._setTarget(Math.round(convert(preset.temperature, "C", unit)));
@@ -1105,7 +1263,7 @@ class VolcanoHybridCard extends HTMLElement {
   }
 
   async _setSetting(role, rawValue) {
-    if (this._stopping || this._busy || this._pending || this._targetRequest || !this._connected()) { this._render(); return; }
+    if (this._settingsBlocked() || !this._connected()) { this._render(); return; }
     const option = role === "shutoff" ? "auto_shutoff" : role;
     if (!this._config[`show_${option}`]) return;
     const entity = this._entities[role];
@@ -1117,73 +1275,82 @@ class VolcanoHybridCard extends HTMLElement {
     } else {
       const setting = this._numberSetting(role);
       if (!setting) return;
-      const value = Number(rawValue);
+      let value = Number(rawValue);
       const steps = (value - setting.min) / setting.step;
-      if (String(rawValue).trim() === "" || !Number.isFinite(value) || value < setting.min || value > setting.max || Math.abs(steps - Math.round(steps)) > 0.0001) {
+      let validStep = Math.abs(steps - Math.round(steps)) <= 0.0001;
+      if (setting.minutes != null && setting.step < 1) {
+        // Send the exact minute in HA's unit. Reject arbitrary fractions between minutes.
+        const exact = setting.min + Math.round(steps) * setting.step;
+        validStep ||= value === durationDisplay(exact);
+        if (validStep) value = exact;
+      }
+      if (String(rawValue).trim() === "" || !Number.isFinite(value) || value < setting.min || value > setting.max || !validStep) {
         this._error = `Choose ${SETTING_LABELS[role]} from ${setting.min} to ${setting.max} ${setting.unit}, in steps of ${setting.step}.`;
         this._render(); return;
       }
-      if (value === setting.value) { this._render(); return; }
+      if (Math.abs(value - setting.value) < setting.step / 2) { this._render(); return; }
       domain = "number"; service = "set_value"; data = { entity_id: entity, value }; expected = value;
     }
-    const token = this._commandToken = {};
+    if (this._savingShutoff()) {
+      if (role === "brightness" || role === "vibration") {
+        this._queuedSetting = { role, rawValue, entity, state: this._state(role).state };
+        this._render();
+      }
+      return;
+    }
+    const token = this._commandToken = { role };
     this._busy = true; this._busyMessage = `Setting ${SETTING_LABELS[role]}…`; this._error = "";
     this._render();
     try {
-      await this._callService(domain, service, data);
+      await this._hass.callService(domain, service, data);
       if (this._commandToken === token && this.isConnected && this._entities[role] === entity) this._waitForConfirmation({ role, expected });
     } catch (error) {
-      if (this._commandToken === token) this._error = error.message || "Setting failed. Check the Bluetooth connection.";
+      if (this._commandToken === token) {
+        this._cancelSettings();
+        this._error = error.message || "Setting failed. Check the Bluetooth connection.";
+      }
     } finally {
       if (this._commandToken === token) { this._commandToken = null; this._busy = false; this._render(); }
     }
   }
 
+  _canStopAll() {
+    if (!this._config?.show_stop_all || !this._config.device || !this._hass || this._stopping) return false;
+    if (this._connected() || this._config.stop_all_entities?.length) return true;
+    // A disabled Bluetooth Status sensor must not block OFF for a running device.
+    const status = this._state("connection")?.state;
+    return (status == null || status === "unknown" || status === "unavailable") &&
+      ["heat", "air"].some(role => this._state(role)?.state === "ON");
+  }
+
   async _stopAll() {
-    if (!this._config?.show_stop_all || !this._config.device || this._stopping) return;
+    if (!this._canStopAll()) return;
     const hass = this._hass, device = this._config.device;
     const selected = [...(this._config.stop_all_entities || [])];
-    if (!this._connected() && !selected.length) return;
-    const inFlight = [...this._serviceCalls];
-    this._resetActions();
-    for (const entity of selected) {
-      clearTimeout(this._scriptRequests.get(entity)?.timer);
-      this._scriptRequests.delete(entity);
-    }
-    // Shutdown survives configuration, connection and DOM resets.
-    const token = this._stopping = { device, entities: { ...this._entities } };
-    this._busy = true; this._busyMessage = "Stopping…"; this._error = "";
+    this._resetActions({ stopping: true });
+    // Keep the original device even if the card is reconfigured during shutdown.
+    const token = this._stopping = { device, entities: this._entities };
+    this._error = "";
     this._render();
-    const errors = [];
-    const attempt = async (label, domain, service, data) => {
-      try { await this._callService(domain, service, data, hass); }
-      catch (error) { errors.push(`${label}: ${error.message || "stop failed"}`); }
-    };
-    // Finish any command already sent before switching the outputs off. Queued
-    // targets were discarded above, and old responses cannot start new writes.
-    await Promise.allSettled(inFlight);
-    // Cancel current automation actions before scripts they may have started.
-    // Their triggers stay attached; future triggers can start a new run.
-    for (const domain of ["automation", "script"]) {
-      await Promise.all(selected.filter(entity => entity.startsWith(`${domain}.`)).map(async entity => {
-        if (!hass.states[entity] || ["unknown", "unavailable"].includes(hass.states[entity].state)) {
-          errors.push(`${entity}: unavailable`); return;
-        }
-        await attempt(entity, domain === "automation" ? DOMAIN : "script",
-          domain === "automation" ? "stop_automation_runs" : "turn_off", { entity_id: entity });
-      }));
-    }
-    // Try both outputs even if a script, automation or the first OFF write fails.
-    await attempt("Heat", DOMAIN, "heat_off", { device_id: device });
-    await attempt("Air", DOMAIN, "pump_off", { device_id: device });
+    let failure;
+    try {
+      // HA completes shutdown even if the dashboard closes.
+      await hass.callService(DOMAIN, "stop_all", {
+        device_id: device, ...(selected.length ? { entity_id: selected } : {}),
+      });
+    } catch (error) { failure = error.message || "Stop all failed. Check the device."; }
     if (this._stopping !== token) return;
-    this._busy = false;
-    if (errors.length) {
+    if (failure) {
       this._stopping = null;
-      if (this._config?.device === device) this._error = `Could not stop everything. ${errors.join("; ")}`;
+      if (this._config?.device === device) this._error = `Could not stop everything. ${failure}`;
     } else {
-      // Keep the guard and deadline independent of ordinary card action resets.
-      // Confirm the original device even if the editor selects another one.
+      // Stop all can finish before a script start returns. Keep that Run button locked.
+      for (const entity of selected) {
+        const request = this._scriptRequests.get(entity);
+        if (!request?.acknowledged) continue;
+        clearTimeout(request.timer);
+        this._scriptRequests.delete(entity);
+      }
       token.confirming = true;
       token.timer = setTimeout(() => {
         if (this._stopping !== token) return;
@@ -1197,30 +1364,33 @@ class VolcanoHybridCard extends HTMLElement {
 
   async _action(action) {
     if (action === "decrease" || action === "increase") { this._adjustTemperature(action); return; }
-    if (this._stopping || this._busy || !this._config?.device) return;
-    if (this._registryError) { await this._resolve(); return; }
+    if (!this._config?.device || this._actionBlocked(action)) return;
+    if (this._registryError) {
+      if (action === "power") await this._resolve();
+      return;
+    }
     const device = this._config.device;
     const connected = this._connected();
     let service, data, confirmation;
     if (action === "power") {
-      this._cancelTemperature();
-      service = connected || this._connecting() ? "disconnect" : "connect";
+      service = this._powerAction();
       data = { device_id: device, ...(service === "connect" ? { wait_until_connected: false } : {}) };
     } else if (["heat", "air"].includes(action)) {
-      if (!connected || !this._known(action) || this._pending || this._targetRequest) return;
+      if (!connected || !this._canToggle(action)) return;
       const on = this._state(action).state === "ON";
       service = `${action === "air" ? "pump" : "heat"}_${on ? "off" : "on"}`;
       data = { device_id: device };
       confirmation = { role: action, expected: on ? "OFF" : "ON" };
     } else return;
-    const token = this._commandToken = {};
+    this._cancelSettings();
+    const token = this._commandToken = { action, device };
     this._busy = true;
     this._busyMessage = action === "power" && connected ? "Turning off heat and air…" : "Sending…";
     this._error = "";
     this._render();
     try {
-      await this._callService(DOMAIN, service, data);
-      if (this._commandToken !== token || !this.isConnected) return;
+      await this._hass.callService(DOMAIN, service, data);
+      if (this._commandToken !== token) return;
       if (confirmation) this._waitForConfirmation(confirmation);
     } catch (error) {
       if (this._commandToken === token) this._error = error.message || "Command failed. Check the Bluetooth connection.";
@@ -1255,11 +1425,10 @@ class VolcanoHybridCardEditor extends HTMLElement {
       this._form.computeLabel = schema => ({ device: "Volcano device", temperature_acceleration: "Temperature button acceleration",
         ...EXTRA_OPTIONS, collapse_extras: "Collapse extra controls", stop_all_entities: "Related scripts and automations" })[schema.name] || schema.name;
       this._form.computeHelper = schema => ({
-        temperature_acceleration: "100% is the default. Higher values speed up a hold sooner; 0% keeps a steady repeat rate.",
-        collapse_extras: "Start with the extra controls folded away. Tap Extra controls to open them; the Hybrid panel stays visible.",
-        show_temperature_presets: "170–230 °C in 5 °C steps. Choose buttons and optional names below. Fahrenheit displays the same temperatures in 9 °F steps.",
-        show_script_buttons: "Show buttons for scripts from the list below. Choose which ones and their order beneath the list.",
-        stop_all_entities: "Used by Stop all and the script buttons. Optional, with no limit. Stop all cancels current script and automation runs, then turns off heat and air. Automations stay enabled and can run again on their next trigger. Bluetooth stays connected.",
+        temperature_acceleration: "Higher values speed up + and − sooner when held. Use 0% for a steady speed. Default is 100%.",
+        collapse_extras: "Tap Extra controls to show the settings below the panel.",
+        show_temperature_presets: "170–230 °C in 5 °C steps, or 338–446 °F in 9 °F steps.",
+        stop_all_entities: "Stop all cancels runs of the selected scripts and automations before turning off heat and air. Automations stay enabled and Bluetooth stays connected.",
       })[schema.name];
       this._form.addEventListener("value-changed", event => {
         event.stopPropagation();
@@ -1302,11 +1471,11 @@ class VolcanoHybridCardEditor extends HTMLElement {
         @media(max-width:450px) { .colours { grid-template-columns:1fr; } }`;
       this.shadowRoot.append(style);
       const note = document.createElement("p");
-      note.textContent = "Temperatures follow the Volcano’s °C / °F setting. Change it under Configuration on the device page.";
+      note.textContent = "Switch between °C and °F on the Volcano’s device page under Configuration → Temperature unit.";
       this.shadowRoot.append(note);
       this._scriptEditor = document.createElement("section");
       this._scriptEditor.className = "script-buttons-editor";
-      this._scriptEditor.innerHTML = '<h3>Script buttons</h3><p>Choose which buttons appear and use the arrows to change their order. Hidden scripts still belong to Stop all.</p><label class="script-select-all"><input type="checkbox">Select all</label><div class="script-editor-list"></div><p class="script-editor-empty">Add scripts to Related scripts and automations above.</p>';
+      this._scriptEditor.innerHTML = '<h3>Script buttons</h3><p>Use the arrows to reorder buttons. Hiding a button won’t remove the script from Stop all.</p><label class="script-select-all"><input type="checkbox">Select all</label><div class="script-editor-list"></div><p class="script-editor-empty">Choose scripts under Related scripts and automations.</p>';
       this._scriptEditor.querySelector(".script-select-all input").addEventListener("change", event => {
         this._updateScriptButtons(items => items.map(item => ({ ...item, show: event.target.checked })));
       });
@@ -1314,7 +1483,7 @@ class VolcanoHybridCardEditor extends HTMLElement {
       this.shadowRoot.append(this._scriptEditor);
       this._presetEditor = document.createElement("section");
       this._presetEditor.className = "preset-editor";
-      this._presetEditor.innerHTML = '<h3>Temperature presets</h3><p>Choose temperatures and optional names. Values here are in °C; the card converts them to °F when the Volcano uses Fahrenheit.</p><label class="preset-select-all"><input type="checkbox">Select all</label><div class="preset-editor-list"></div>';
+      this._presetEditor.innerHTML = '<h3>Temperature presets</h3><p>Choose presets in °C. The card displays them in your Volcano’s unit.</p><label class="preset-select-all"><input type="checkbox">Select all</label><div class="preset-editor-list"></div>';
       this._presetEditor.querySelector(".preset-select-all input").addEventListener("change", event => {
         this._updatePresets(items => items.map(item => ({ ...item, show: event.target.checked })));
       });
@@ -1461,7 +1630,7 @@ window.customCards = window.customCards || [];
 if (!window.customCards.some(card => card.type === "volcano-hybrid-card")) window.customCards.push({
   type: "volcano-hybrid-card",
   name: "Volcano Hybrid",
-  description: "The Hybrid control panel. Select your Volcano device; controls are discovered automatically.",
+  description: "Select your Volcano Hybrid to add its controls to the dashboard.",
   preview: true,
   documentationURL: "https://github.com/Chuffnugget/volcano_integration#hybrid-dashboard-card",
 });

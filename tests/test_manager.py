@@ -9,6 +9,7 @@ from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.volcano_integration.const import (
     BT_STATUS_CONNECTING,
+    REGISTER2_UUID,
     REGISTER3_UUID,
     UUID_AUTO_SHUT_OFF_SETTING,
     UUID_FIRMWARE_VERSION,
@@ -16,6 +17,8 @@ from custom_components.volcano_integration.const import (
     UUID_HOURS_OF_OPERATION,
     UUID_LED_BRIGHTNESS,
     UUID_MINUTES_OF_OPERATION,
+    UUID_PUMP_NOTIFICATIONS,
+    UUID_SERIAL_NUMBER,
     UUID_TEMP,
 )
 
@@ -89,6 +92,7 @@ async def test_not_ready_until_notifications_are_subscribed(manager, peripheral)
 
 
 async def test_initialization_failure_releases_client(manager, peripheral):
+    peripheral.properties[UUID_PUMP_NOTIFICATIONS] = ["notify"]
     peripheral.start_notify.side_effect = BleakError("Subscription failed")
     await manager.async_user_connect()
     await drain()
@@ -127,6 +131,7 @@ async def test_cancelled_disconnect_finishes_before_reconnect(manager, periphera
         closed.set()
 
     peripheral.disconnect.side_effect = delayed_close
+    peripheral.properties[UUID_PUMP_NOTIFICATIONS] = ["notify"]
     peripheral.start_notify.side_effect = BleakError("Subscription failed")
     await manager.async_user_connect()
     await asyncio.wait_for(closing.wait(), 1)
@@ -157,12 +162,130 @@ async def test_cancelled_disconnect_finishes_before_reconnect(manager, periphera
     peripheral.disconnect.assert_awaited_once()
 
 
+@pytest.mark.parametrize("refused", [UUID_SERIAL_NUMBER, UUID_LED_BRIGHTNESS])
+@pytest.mark.parametrize("stall", [False, True])
+async def test_optional_read_failure_keeps_healthy_connection(
+    manager, peripheral, refused, stall, monkeypatch, ble
+):
+    monkeypatch.setattr(
+        "custom_components.volcano_integration.bluetooth_coordinator.IO_TIMEOUT", 0.05
+    )
+
+    async def read(uuid):
+        if uuid == refused:
+            if stall:
+                await asyncio.Future()
+            raise BleakError("Read not permitted")
+        return await peripheral.read(uuid)
+
+    peripheral.read_gatt_char.side_effect = read
+    await connect_manager(manager)
+    assert manager.state.serial_number == (None if refused == UUID_SERIAL_NUMBER else "VH123456")
+    assert manager.state.led_brightness == (None if refused == UUID_LED_BRIGHTNESS else 20)
+    assert manager.state.auto_shut_off_setting == 30
+    await manager.set_heater_temperature(180)
+    assert manager.state.target_temperature == 180
+    assert ble.await_count == 1
+    peripheral.disconnect.assert_not_awaited()
+
+
+async def test_timeout_during_real_link_loss_still_reconnects(
+    manager, peripheral, monkeypatch, ble
+):
+    async def read(uuid):
+        if uuid == UUID_SERIAL_NUMBER and ble.await_count == 1:
+            peripheral.drop()
+            raise TimeoutError
+        return await peripheral.read(uuid)
+
+    peripheral.read_gatt_char.side_effect = read
+    monkeypatch.setattr(manager, "_wait_retry", AsyncMock())
+    await connect_manager(manager)
+    assert ble.await_count == 2
+    assert manager.state.serial_number == "VH123456"
+
+
+@pytest.mark.parametrize("refused", [UUID_HEATER_SETPOINT, REGISTER2_UUID, UUID_PUMP_NOTIFICATIONS])
+async def test_refused_control_read_preserves_notifications_and_other_controls(
+    manager, peripheral, refused
+):
+    async def read(uuid):
+        if uuid == refused:
+            raise BleakError("Read not permitted")
+        return await peripheral.read(uuid)
+
+    peripheral.read_gatt_char.side_effect = read
+    await connect_manager(manager)
+    if refused == UUID_HEATER_SETPOINT:
+        assert manager.state.target_temperature is None
+        with pytest.raises(HomeAssistantError, match="could not confirm"):
+            await manager.set_heater_temperature(180)
+        assert manager.state.target_temperature is None
+    elif refused == REGISTER2_UUID:
+        assert manager.state.temperature_unit is None
+        assert manager.state.temperature_unit_fallback is None
+        peripheral.notification_callbacks[refused](None, bytes.fromhex("0002"))
+        async with manager._io_lock:
+            await manager._read_temperature_unit()
+        assert manager.state.temperature_unit == "F"
+    else:
+        assert manager.state.heat_state is manager.state.pump_state is None
+        peripheral.notification_callback(None, bytes.fromhex("2020"))
+        assert manager.state.heat_state is manager.state.pump_state is True
+    await manager.set_led_brightness(44)
+    assert manager.state.led_brightness == 44
+    peripheral.disconnect.assert_not_awaited()
+
+
+@pytest.mark.parametrize("advertises_notify", [True, False])
+async def test_readable_status_falls_back_to_polling_and_retries_next_connection(
+    manager, peripheral, monkeypatch, advertises_notify
+):
+    monkeypatch.setattr(
+        "custom_components.volcano_integration.bluetooth_coordinator.TEMP_POLL_INTERVAL", 0.01
+    )
+    if not advertises_notify:
+        peripheral.properties[UUID_PUMP_NOTIFICATIONS] = ["read"]
+
+    async def notify(uuid, callback):
+        if uuid == UUID_PUMP_NOTIFICATIONS:
+            raise BleakError("Subscription refused")
+        await peripheral.notify(uuid, callback)
+
+    peripheral.start_notify.side_effect = notify
+    await connect_manager(manager)
+    attempted = [call.args[0] for call in peripheral.start_notify.await_args_list]
+    assert (UUID_PUMP_NOTIFICATIONS in attempted) == advertises_notify
+    assert manager.state.heat_state is True and manager.state.pump_state is False
+    peripheral.values[UUID_PUMP_NOTIFICATIONS] = bytes.fromhex("0020")
+    async with asyncio.timeout(1):
+        while manager.state.pump_state is not True:
+            await manager._changed.wait()
+    assert manager.state.heat_state is False
+    assert manager.connected
+    await manager.async_stop_outputs()
+    assert manager.state.pump_state is False
+    await manager.stop()
+    peripheral.properties.clear()
+    peripheral.start_notify.side_effect = peripheral.notify
+    await connect_manager(manager)
+    assert not manager._poll_status
+    peripheral.notification_callback(None, bytes.fromhex("2020"))
+    assert manager.state.heat_state is manager.state.pump_state is True
+
+
 @pytest.mark.parametrize("error", [BleakError("Lost link"), EOFError("Transport closed")])
 async def test_failed_write_raises_and_clears_stale_readings(manager, peripheral, error):
     await connect_manager(manager)
-    peripheral.write_gatt_char.side_effect = error
+
+    async def lose_link(*args, **kwargs):
+        peripheral.drop()
+        raise error
+
+    peripheral.write_gatt_char.side_effect = lose_link
     with pytest.raises(HomeAssistantError, match="command failed"):
         await manager.set_heater_temperature(190)
+    assert not manager.connected
     assert manager.state.current_temperature is None
     assert manager.state.target_temperature is None
 
@@ -371,30 +494,33 @@ async def test_malformed_notification_becomes_unknown(manager, peripheral):
     assert manager.state.raw_status == "23"
 
 
-async def test_read_and_write_are_serialized(manager, peripheral):
+async def test_target_write_waits_for_background_poll(manager, peripheral, monkeypatch):
+    monkeypatch.setattr(
+        "custom_components.volcano_integration.bluetooth_coordinator.TEMP_POLL_INTERVAL", 0.01
+    )
     await connect_manager(manager)
-    started, release = asyncio.Event(), asyncio.Event()
-    original_read = peripheral.read_gatt_char.side_effect
+    reading, release, requested = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     async def blocked_read(uuid):
         if uuid == UUID_TEMP:
-            started.set()
+            reading.set()
             await release.wait()
-        return await original_read(uuid)
+        return await peripheral.read(uuid)
+
+    async def change_target():
+        requested.set()
+        await manager.set_heater_temperature(190)
 
     peripheral.read_gatt_char.side_effect = blocked_read
-
-    async def poll():
-        async with manager._io_lock:
-            await manager._read_temperature()
-
-    poll_task = asyncio.create_task(poll())
-    await started.wait()
-    command = asyncio.create_task(manager.set_heater_temperature(190))
-    await drain()
-    peripheral.write_gatt_char.assert_not_awaited()
-    release.set()
-    await asyncio.gather(poll_task, command)
+    await asyncio.wait_for(reading.wait(), 1)
+    command = asyncio.create_task(change_target())
+    try:
+        await requested.wait()
+        peripheral.write_gatt_char.assert_not_awaited()
+    finally:
+        release.set()
+        await asyncio.wait_for(command, 1)
+    peripheral.write_gatt_char.assert_awaited_once()
     assert manager.state.target_temperature == 190
 
 
@@ -427,6 +553,9 @@ async def test_reconnect_resolves_a_new_proxy(manager, peripheral, ble, monkeypa
 
 
 async def test_transport_eof_during_poll_retries(manager, peripheral, monkeypatch):
+    monkeypatch.setattr(
+        "custom_components.volcano_integration.bluetooth_coordinator.TEMP_POLL_INTERVAL", 0.02
+    )
     await connect_manager(manager)
     retry_started = asyncio.Event()
 

@@ -1,4 +1,4 @@
-"""Set up the Volcano integration and preserve its public service names."""
+"""Set up Volcano devices and route Home Assistant actions."""
 
 import asyncio
 import logging
@@ -11,6 +11,7 @@ from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import (
     ConfigEntryError,
+    HomeAssistantError,
     ServiceValidationError,
     Unauthorized,
     UnknownUser,
@@ -38,23 +39,36 @@ from .stop_automation_runs import (
     SERVICE_STOP_AUTOMATION_RUNS,
     STOP_AUTOMATION_RUNS_SCHEMA,
     async_stop_automation_runs,
+    async_stop_selected_runs,
 )
 
 _LOGGER = logging.getLogger(__name__)
 type VolcanoConfigEntry = ConfigEntry[VolcanoBTManager]
+
+
+def _whole_number(minimum: int, maximum: int) -> vol.All:
+    """Check bounds before rounding settings and timeout seconds to the nearest integer."""
+    return vol.All(vol.Any(int, vol.Coerce(float)), vol.Range(min=minimum, max=maximum), round)
+
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 PLATFORMS = [Platform.SENSOR, Platform.BUTTON, Platform.NUMBER, Platform.SWITCH, Platform.SELECT]
 TARGET_SCHEMA = {vol.Optional("device_id"): vol.All(cv.ensure_list, [cv.string])}
 SERVICE_SCHEMAS = {
     SERVICE_STOP_AUTOMATION_RUNS: STOP_AUTOMATION_RUNS_SCHEMA,
+    "stop_all": vol.Schema(
+        {
+            **TARGET_SCHEMA,
+            vol.Optional("entity_id", default=list): vol.All(
+                cv.entity_ids, [vol.Match(r"^(?:script|automation)\.")]
+            ),
+        }
+    ),
     "connect": vol.Schema(
         {
             **TARGET_SCHEMA,
             vol.Optional("wait_until_connected", default=True): cv.boolean,
-            vol.Optional("timeout", default=CONNECT_WAIT_TIMEOUT): vol.All(
-                vol.Coerce(int), vol.Range(min=1, max=900)
-            ),
+            vol.Optional("timeout", default=CONNECT_WAIT_TIMEOUT): _whole_number(1, 900),
         }
     ),
     "disconnect": vol.Schema(TARGET_SCHEMA),
@@ -68,16 +82,14 @@ SERVICE_SCHEMAS = {
     "set_led_brightness": vol.Schema(
         {
             **TARGET_SCHEMA,
-            vol.Required("brightness", default=20): vol.All(
-                vol.Coerce(int), vol.Range(min=MIN_BRIGHTNESS, max=MAX_BRIGHTNESS)
-            ),
+            vol.Required("brightness", default=20): _whole_number(MIN_BRIGHTNESS, MAX_BRIGHTNESS),
         }
     ),
     "set_auto_shutoff_setting": vol.Schema(
         {
             **TARGET_SCHEMA,
-            vol.Required("minutes", default=30): vol.All(
-                vol.Coerce(int), vol.Range(min=MIN_SHUTOFF_MINUTES, max=MAX_SHUTOFF_MINUTES)
+            vol.Required("minutes", default=30): _whole_number(
+                MIN_SHUTOFF_MINUTES, MAX_SHUTOFF_MINUTES
             ),
         }
     ),
@@ -101,9 +113,11 @@ SERVICE_ENTITIES = {
 }
 
 
-def _resolve_manager(hass: HomeAssistant, call: ServiceCall) -> VolcanoBTManager:
+def _resolve_entry_id(hass: HomeAssistant, call: ServiceCall) -> str:
+    """Select once, including the sole configured Volcano during a Stop all reload."""
     managers = hass.data.get(DOMAIN, {})
     device_ids = call.data.get("device_id")
+    entry_ids = None
     if device_ids is not None:
         if len(device_ids) != 1:
             raise ServiceValidationError("Select exactly one Volcano device")
@@ -116,9 +130,14 @@ def _resolve_manager(hass: HomeAssistant, call: ServiceCall) -> VolcanoBTManager
                 if hasattr(device, "config_entry_id")
                 else device.config_entries
             )
-        matches = [manager for entry_id, manager in managers.items() if entry_id in entry_ids]
-    else:
-        matches = list(managers.values())
+    matches = [key for key in managers if entry_ids is None or key in entry_ids]
+    if not matches and call.service == "stop_all":
+        # A registered Volcano can still have active HA workflows during reload.
+        matches = [
+            entry.entry_id
+            for entry in hass.config_entries.async_entries(DOMAIN)
+            if entry_ids is None or entry.entry_id in entry_ids
+        ]
     if len(matches) != 1:
         raise ServiceValidationError(
             "Select a loaded Volcano device; a target can only be omitted when exactly one is loaded"
@@ -127,7 +146,7 @@ def _resolve_manager(hass: HomeAssistant, call: ServiceCall) -> VolcanoBTManager
 
 
 async def _async_check_control_permission(
-    hass: HomeAssistant, call: ServiceCall, manager: VolcanoBTManager
+    hass: HomeAssistant, call: ServiceCall, manager: VolcanoBTManager, service: str
 ) -> None:
     """Apply the corresponding entity's permissions to this device's action."""
     if call.context.user_id is None:
@@ -136,7 +155,7 @@ async def _async_check_control_permission(
     user = await hass.auth.async_get_user(call.context.user_id)
     if user is None:
         raise UnknownUser(context=call.context, permission=POLICY_CONTROL)
-    platform, key = SERVICE_ENTITIES[call.service]
+    platform, key = SERVICE_ENTITIES[service]
     entity_id = er.async_get(hass).async_get_entity_id(
         platform, DOMAIN, f"volcano_{key}_{manager.bt_address}"
     )
@@ -153,12 +172,71 @@ async def _async_check_control_permission(
         )
 
 
+async def _async_stop_all(
+    hass: HomeAssistant,
+    call: ServiceCall,
+    entry_id: str,
+    address: str | None,
+    manager: VolcanoBTManager | None,
+) -> None:
+    """Cancel selected runs before the OFF writes, independently of the dashboard."""
+    errors = await async_stop_selected_runs(hass, call)
+    # A call made while the entry was offline can find it connected after cleanup.
+    # A call accepted on a live connection must finish on that same manager.
+    if manager is None:
+        manager = hass.data[DOMAIN].get(entry_id)
+    if manager is None or manager.bt_address != address:
+        errors.append("Volcano is unloaded. Check heat and air on the device.")
+        raise HomeAssistantError("; ".join(errors))
+    allowed = []
+    for service in ("heat_off", "pump_off"):
+        try:
+            await _async_check_control_permission(hass, call, manager, service)
+            allowed.append(service)
+        except (Unauthorized, UnknownUser):
+            errors.append(f"{service}: no control permission")
+
+    try:
+        if len(allowed) == 2:
+            await manager.async_stop_outputs()
+        elif allowed:
+            await manager.write_gatt_command(*COMMANDS[allowed[0]])
+    except HomeAssistantError as err:
+        errors.append(str(err))
+    if errors:
+        raise HomeAssistantError("; ".join(errors))
+
+
+def _log_detached_stop(task: asyncio.Task) -> None:
+    if not task.cancelled() and (error := task.exception()) is not None:
+        _LOGGER.error("Volcano Stop all failed after the caller left: %s", error)
+
+
 async def _handle_service(hass: HomeAssistant, call: ServiceCall) -> None:
     if call.service == SERVICE_STOP_AUTOMATION_RUNS:
         await async_stop_automation_runs(hass, call)
         return
-    manager = _resolve_manager(hass, call)
-    await _async_check_control_permission(hass, call, manager)
+    entry_id = _resolve_entry_id(hass, call)
+    if call.service == "stop_all":
+        entry = hass.config_entries.async_get_entry(entry_id)
+        address = entry.data.get("bt_address") if entry is not None else None
+        manager = hass.data[DOMAIN].get(entry_id)
+        if manager is not None and not manager.connected:
+            manager = None
+        # The caller can disappear mid-shutdown or be one of the scripts being stopped.
+        operation = hass.async_create_task(
+            _async_stop_all(hass, call, entry_id, address, manager), "Volcano stop all"
+        )
+        if manager is not None:
+            manager.async_track_stop_all(operation)
+        try:
+            await asyncio.shield(operation)
+        except asyncio.CancelledError:
+            operation.add_done_callback(_log_detached_stop)
+            raise
+        return
+    manager = hass.data[DOMAIN][entry_id]
+    await _async_check_control_permission(hass, call, manager, call.service)
     if call.service == "connect":
         await manager.async_user_connect()
         if call.data["wait_until_connected"]:
@@ -178,16 +256,27 @@ async def _handle_service(hass: HomeAssistant, call: ServiceCall) -> None:
         await manager.set_auto_shutoff_setting(call.data["minutes"])
 
 
-async def async_setup_frontend(hass: HomeAssistant) -> None:
+async def async_setup_frontend(hass: HomeAssistant, config: dict | None = None) -> None:
     """Keep optional frontend imports and failures outside device setup."""
+    if config is not None:
+        from homeassistant.setup import async_setup_component
+
+        # Frontend owns HTTP and Lovelace dependencies. A failed dashboard must
+        # not prevent this integration's services and device entities loading.
+        if not await async_setup_component(hass, "frontend", config):
+            raise RuntimeError("Home Assistant frontend is unavailable")
+
     from .frontend import async_setup_frontend as setup_frontend
 
     await setup_frontend(hass)
 
 
-async def _async_setup_optional_frontend(hass: HomeAssistant) -> None:
+async def _async_setup_optional_frontend(hass: HomeAssistant, config: dict | None = None) -> None:
     try:
-        await async_setup_frontend(hass)
+        if config is None:
+            await async_setup_frontend(hass)
+        else:
+            await async_setup_frontend(hass, config)
     except Exception:
         _LOGGER.warning(
             "Could not register the Volcano Hybrid card; Bluetooth controls remain available",
@@ -197,7 +286,15 @@ async def _async_setup_optional_frontend(hass: HomeAssistant) -> None:
 
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     """Register domain services once, independently of individual entries."""
-    await _async_setup_optional_frontend(hass)
+    # Older releases persisted entry titles in repair placeholders. Scrub those
+    # even for disabled legacy entries whose migration will not run this boot.
+    for (domain, issue_id), issue in tuple(ir.async_get(hass).issues.items()):
+        if (
+            domain == DOMAIN
+            and issue.translation_key == "legacy_configuration"
+            and issue.translation_placeholders
+        ):
+            _async_create_legacy_issue(hass, issue_id)
     hass.data.setdefault(DOMAIN, {})
     for service in (*SERVICE_SCHEMAS, *COMMANDS):
         hass.services.async_register(
@@ -206,6 +303,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
             partial(_handle_service, hass),
             schema=SERVICE_SCHEMAS.get(service, vol.Schema(TARGET_SCHEMA)),
         )
+    await _async_setup_optional_frontend(hass, config)
     return True
 
 
@@ -266,19 +364,23 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
         _LOGGER.warning("Could not remove the Volcano Hybrid card resource", exc_info=True)
 
 
+def _async_create_legacy_issue(hass: HomeAssistant, issue_id: str) -> None:
+    """Keep persistent repairs safe for HA's complete diagnostics download."""
+    ir.async_create_issue(
+        hass,
+        DOMAIN,
+        issue_id,
+        is_fixable=False,
+        is_persistent=True,
+        severity=ir.IssueSeverity.ERROR,
+        translation_key="legacy_configuration",
+    )
+
+
 async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Explain legacy entries without guessing which physical device they used."""
     if entry.version == 1:
-        ir.async_create_issue(
-            hass,
-            DOMAIN,
-            f"legacy_entry_{entry.entry_id}",
-            is_fixable=False,
-            is_persistent=True,
-            severity=ir.IssueSeverity.ERROR,
-            translation_key="legacy_configuration",
-            translation_placeholders={"name": entry.title},
-        )
+        _async_create_legacy_issue(hass, f"legacy_entry_{entry.entry_id}")
         _LOGGER.error(
             "Volcano entry %s uses legacy configuration; see Repairs for setup instructions",
             entry.entry_id,
