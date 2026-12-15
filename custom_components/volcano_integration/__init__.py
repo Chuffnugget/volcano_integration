@@ -5,7 +5,7 @@ import logging
 from functools import partial
 
 import voluptuous as vol
-from homeassistant.auth.permissions.const import CAT_ENTITIES, POLICY_CONTROL
+from homeassistant.auth.permissions.const import CAT_ENTITIES, POLICY_CONTROL, POLICY_READ
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.core import HomeAssistant, ServiceCall
@@ -29,11 +29,13 @@ from .const import (
     MAX_SHUTOFF_MINUTES,
     MIN_BRIGHTNESS,
     MIN_SHUTOFF_MINUTES,
+    TEMPERATURE_TIMEOUT,
     UUID_HEAT_OFF,
     UUID_HEAT_ON,
     UUID_PUMP_OFF,
     UUID_PUMP_ON,
 )
+from .events import VolcanoEvents
 from .protocol import normalize_setpoint
 from .stop_automation_runs import (
     SERVICE_STOP_AUTOMATION_RUNS,
@@ -54,7 +56,20 @@ def _whole_number(minimum: int, maximum: int) -> vol.All:
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 PLATFORMS = [Platform.SENSOR, Platform.BUTTON, Platform.NUMBER, Platform.SWITCH, Platform.SELECT]
 TARGET_SCHEMA = {vol.Optional("device_id"): vol.All(cv.ensure_list, [cv.string])}
+DISPLAY_ACTIONS = ("wake_display", "enter_standby", "restart_standby_countdown")
+WAIT_TIMEOUTS = {
+    "wait_until_connected": CONNECT_WAIT_TIMEOUT,
+    "wait_for_temperature": TEMPERATURE_TIMEOUT,
+    "wait_until_outputs_off": 300,
+}
 SERVICE_SCHEMAS = {
+    **{action: vol.Schema(TARGET_SCHEMA) for action in DISPLAY_ACTIONS},
+    **{
+        action: vol.Schema(
+            {**TARGET_SCHEMA, vol.Optional("timeout", default=seconds): _whole_number(1, 900)}
+        )
+        for action, seconds in WAIT_TIMEOUTS.items()
+    },
     SERVICE_STOP_AUTOMATION_RUNS: STOP_AUTOMATION_RUNS_SCHEMA,
     "stop_all": vol.Schema(
         {
@@ -101,15 +116,25 @@ COMMANDS = {
     "heat_off": (UUID_HEAT_OFF, b"\x00"),
 }
 SERVICE_ENTITIES = {
-    "connect": (Platform.BUTTON, "connect_button"),
-    "disconnect": (Platform.BUTTON, "disconnect_button"),
-    "heat_on": (Platform.BUTTON, "heat_on_button"),
-    "heat_off": (Platform.BUTTON, "heat_off_button"),
-    "pump_on": (Platform.BUTTON, "pump_on_button"),
-    "pump_off": (Platform.BUTTON, "pump_off_button"),
-    "set_temperature": (Platform.NUMBER, "heater_temperature_setpoint"),
-    "set_led_brightness": (Platform.NUMBER, "led_brightness_number"),
-    "set_auto_shutoff_setting": (Platform.NUMBER, "auto_shutoff_minutes"),
+    "connect": ((Platform.BUTTON, "connect_button"),),
+    "disconnect": ((Platform.BUTTON, "disconnect_button"),),
+    "heat_on": ((Platform.BUTTON, "heat_on_button"),),
+    "heat_off": ((Platform.BUTTON, "heat_off_button"),),
+    "pump_on": ((Platform.BUTTON, "pump_on_button"),),
+    "pump_off": ((Platform.BUTTON, "pump_off_button"),),
+    "set_temperature": ((Platform.NUMBER, "heater_temperature_setpoint"),),
+    "set_led_brightness": ((Platform.NUMBER, "led_brightness_number"),),
+    "set_auto_shutoff_setting": ((Platform.NUMBER, "auto_shutoff_minutes"),),
+    **{
+        action: ((Platform.NUMBER, "led_brightness_number"), (Platform.SWITCH, "auto_standby"))
+        for action in DISPLAY_ACTIONS
+    },
+    "wait_until_connected": ((Platform.SENSOR, "bt_status"),),
+    "wait_for_temperature": (
+        (Platform.SENSOR, "current_temperature"),
+        (Platform.NUMBER, "heater_temperature_setpoint"),
+    ),
+    "wait_until_outputs_off": ((Platform.SENSOR, "heat_status"), (Platform.SENSOR, "pump_status")),
 }
 
 
@@ -145,31 +170,33 @@ def _resolve_entry_id(hass: HomeAssistant, call: ServiceCall) -> str:
     return matches[0]
 
 
-async def _async_check_control_permission(
+async def _async_check_permission(
     hass: HomeAssistant, call: ServiceCall, manager: VolcanoBTManager, service: str
 ) -> None:
     """Apply the corresponding entity's permissions to this device's action."""
     if call.context.user_id is None:
         # Automations and other internal calls may not have a user context.
         return
+    policy = POLICY_READ if service in WAIT_TIMEOUTS else POLICY_CONTROL
     user = await hass.auth.async_get_user(call.context.user_id)
     if user is None:
-        raise UnknownUser(context=call.context, permission=POLICY_CONTROL)
-    platform, key = SERVICE_ENTITIES[service]
-    entity_id = er.async_get(hass).async_get_entity_id(
-        platform, DOMAIN, f"volcano_{key}_{manager.bt_address}"
-    )
-    if (
-        not user.is_active
-        or entity_id is None
-        or not user.permissions.check_entity(entity_id, POLICY_CONTROL)
-    ):
-        raise Unauthorized(
-            context=call.context,
-            entity_id=entity_id,
-            perm_category=CAT_ENTITIES,
-            permission=POLICY_CONTROL,
+        raise UnknownUser(context=call.context, permission=policy)
+    registry = er.async_get(hass)
+    for platform, key in SERVICE_ENTITIES[service]:
+        entity_id = registry.async_get_entity_id(
+            platform, DOMAIN, f"volcano_{key}_{manager.bt_address}"
         )
+        if (
+            not user.is_active
+            or entity_id is None
+            or not user.permissions.check_entity(entity_id, policy)
+        ):
+            raise Unauthorized(
+                context=call.context,
+                entity_id=entity_id,
+                perm_category=CAT_ENTITIES,
+                permission=policy,
+            )
 
 
 async def _async_stop_all(
@@ -191,7 +218,7 @@ async def _async_stop_all(
     allowed = []
     for service in ("heat_off", "pump_off"):
         try:
-            await _async_check_control_permission(hass, call, manager, service)
+            await _async_check_permission(hass, call, manager, service)
             allowed.append(service)
         except (Unauthorized, UnknownUser):
             errors.append(f"{service}: no control permission")
@@ -236,8 +263,16 @@ async def _handle_service(hass: HomeAssistant, call: ServiceCall) -> None:
             raise
         return
     manager = hass.data[DOMAIN][entry_id]
-    await _async_check_control_permission(hass, call, manager, call.service)
-    if call.service == "connect":
+    await _async_check_permission(hass, call, manager, call.service)
+    if call.service in DISPLAY_ACTIONS:
+        await manager.standby.async_display_action(call.service)
+    elif call.service == "wait_until_connected":
+        await manager.wait_until_connected(call.data["timeout"], wait_for_request=True)
+    elif call.service == "wait_for_temperature":
+        await manager.wait_for_current_target(call.data["timeout"])
+    elif call.service == "wait_until_outputs_off":
+        await manager.wait_until_outputs_off(call.data["timeout"])
+    elif call.service == "connect":
         await manager.async_user_connect()
         if call.data["wait_until_connected"]:
             await manager.wait_until_connected(timeout=call.data["timeout"])
@@ -327,6 +362,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: VolcanoConfigEntry) -> b
         # cannot both load. Restore the resource after the final device was removed.
         await _async_setup_optional_frontend(hass)
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+        events = VolcanoEvents(manager, entry.entry_id)
+        entry.async_on_unload(manager.async_add_listener(events.update))
     except (Exception, asyncio.CancelledError):
         hass.data[DOMAIN].pop(entry.entry_id, None)
         await manager.async_shutdown()

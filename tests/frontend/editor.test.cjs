@@ -104,7 +104,7 @@ test("visual editor needs only a device, and preserves unrelated card options", 
     return { loadedForm, schema: form.schema, changed, stub: customElements.get("volcano-hybrid-card").getStubConfig(demo.hass) };
   });
   assert.equal(result.schema[0].selector.device.filter.integration, "volcano_integration");
-  assert.equal(result.schema.length, 10);
+  assert.deepEqual(result.schema.find(field => field.name === "show_auto_standby").selector, { boolean: {} });
   assert.equal(result.loadedForm, true);
   assert.deepEqual(result.stub, { device: "volcano-one" });
   assert.equal(result.changed.device, "volcano-two");

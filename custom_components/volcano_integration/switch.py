@@ -1,15 +1,36 @@
-"""Vibration switch for the Volcano Hybrid."""
+"""Volcano vibration and display standby switches."""
 
 from typing import Any
 
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.helpers.entity import EntityCategory
 
-from .entity import VolcanoEntity
+from .entity import StandbySetting, VolcanoEntity
 
 
 async def async_setup_entry(hass, entry, async_add_entities) -> None:
-    async_add_entities([VolcanoVibrationSwitch(entry.runtime_data, entry)])
+    manager = entry.runtime_data
+    async_add_entities([VolcanoVibrationSwitch(manager, entry), AutoStandbySwitch(manager, entry)])
+
+
+class AutoStandbySwitch(StandbySetting, SwitchEntity):
+    """Enable automatic display dimming for this Volcano."""
+
+    _attr_name = "Auto standby"
+    _attr_icon = "mdi:brightness-auto"
+
+    def __init__(self, manager, entry) -> None:
+        super().__init__(manager, entry, "auto_standby")
+
+    @property
+    def is_on(self) -> bool:
+        return self.manager.standby.enabled
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        self.manager.standby.configure(enabled=True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        self.manager.standby.configure(enabled=False)
 
 
 class VolcanoVibrationSwitch(VolcanoEntity, SwitchEntity):

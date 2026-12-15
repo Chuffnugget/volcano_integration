@@ -2,6 +2,46 @@ const assert = require("node:assert/strict");
 const { createServer } = require("node:http");
 const { test, cardResets } = require("./helpers.cjs");
 
+for (const [role, other, service] of [["heat", "air", "heat_on"], ["air", "heat", "pump_on"]]) {
+  test(`releasing a held ${role} button after Stop all cannot start it`, async ({
+    page, button, holdButton, enableExtras,
+  }) => {
+    await page.setViewportSize({ width: 1000, height: 1400 });
+    await enableExtras();
+    await page.evaluate(other => demo.update(other, "ON"), other);
+    await holdButton(role);
+    await button("stop-all").press("Enter");
+    await page.waitForFunction(() => !demo.card._stopping);
+    assert.equal(await button(other).getAttribute("aria-pressed"), "false");
+    await page.mouse.up();
+    assert.deepEqual(await page.evaluate(() => demo.calls.map(c => c.service)), ["stop_all"]);
+    await button(role).click();
+    assert.deepEqual(await page.evaluate(() => demo.calls.map(c => c.service)), ["stop_all", service]);
+  });
+
+  test(`a panel shutdown cancels an old ${role} start`, async ({ page, holdButton, button }) => {
+    await holdButton(role);
+    await page.evaluate(role => {
+      demo.update(role, "ON");
+      demo.update(role, "OFF");
+    }, role);
+    await page.mouse.up();
+    assert.deepEqual(await page.evaluate(() => demo.calls), []);
+    await button(role).click();
+    assert.deepEqual(await page.evaluate(() => demo.calls.map(c => c.service)), [service]);
+  });
+
+  test(`reconnecting Bluetooth cancels a held ${role} start`, async ({ page, holdButton }) => {
+    await holdButton(role);
+    await page.evaluate(() => {
+      demo.update("connection", "DISCONNECTED");
+      demo.update("connection", "CONNECTED");
+    });
+    await page.mouse.up();
+    assert.deepEqual(await page.evaluate(() => demo.calls), []);
+  });
+}
+
 test("Stop all can interrupt other controls without forgetting a pending Disconnect", async ({
   page, button, iconLit, enableExtras,
 }) => {

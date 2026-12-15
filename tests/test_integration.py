@@ -113,7 +113,8 @@ async def test_shutdown_and_unload_release_listeners(hass, entry, integration):
     entities = er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
     enabled = [entity for entity in entities if entity.disabled_by is None]
     assert enabled
-    assert len(integration._listeners) == len(enabled)
+    # One listener per entity, plus the shared device automation listener.
+    assert len(integration._listeners) == len(enabled) + 1
     await hass.services.async_call(DOMAIN, "connect", {}, blocking=True)
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()

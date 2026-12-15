@@ -2,6 +2,13 @@
 export function setup(card, options = {}) {
   const keys = { current: "current_temperature", target: "heater_temperature_setpoint", heat: "heat_status", air: "pump_status", connection: "bt_status", brightness: "led_brightness_number", shutoff: "auto_shutoff_minutes", vibration: "vibration", heatOn: "heat_on_button", airOn: "pump_on_button" };
   const ids = { current: "sensor.renamed_current", target: "number.renamed_target", heat: "sensor.renamed_heat", air: "sensor.renamed_air", connection: "sensor.renamed_bluetooth", brightness: "number.renamed_brightness", shutoff: "number.renamed_shutoff", vibration: "switch.renamed_vibration", heatOn: "button.renamed_heat_on", airOn: "button.renamed_air_on" };
+  for (const [key, domain] of Object.entries({
+    auto_standby: "switch", active_brightness: "number", standby_brightness: "number",
+    standby_delay: "number", standby_status: "sensor",
+  })) {
+    keys[key] = key;
+    ids[key] = `${domain}.renamed_${key}`;
+  }
   const registry = Object.entries(ids).map(([role, entity_id]) => ({
     entity_id, device_id: "volcano-one", platform: "volcano_integration", unique_id: `volcano_${keys[role]}_aa:bb:cc:dd:ee:ff`, disabled_by: null,
   }));
@@ -21,6 +28,11 @@ export function setup(card, options = {}) {
       [ids.brightness]: { state: "80", attributes: { min: 0, max: 100, step: 1, unit_of_measurement: "%" } },
       [ids.shutoff]: { state: "120", attributes: { min: 30, max: 360, step: 1, unit_of_measurement: "min" } },
       [ids.vibration]: { state: "off", attributes: {} },
+      [ids.auto_standby]: { state: "off", attributes: {} },
+      [ids.active_brightness]: { state: "80", attributes: { min: 0, max: 100, step: 1, unit_of_measurement: "%" } },
+      [ids.standby_brightness]: { state: "10", attributes: { min: 0, max: 100, step: 1, unit_of_measurement: "%" } },
+      [ids.standby_delay]: { state: "5", attributes: { min: 0, max: 60, step: 1, unit_of_measurement: "min" } },
+      [ids.standby_status]: { state: "Disabled", attributes: {} },
     },
     config: { unit_system: { temperature: "°C" } },
     devices: { "volcano-one": { id: "volcano-one", identifiers: [["volcano_integration", "aa:bb:cc:dd:ee:ff"]] } },

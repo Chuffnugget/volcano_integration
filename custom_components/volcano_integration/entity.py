@@ -1,7 +1,7 @@
 """Shared entity identity, availability and push subscriptions."""
 
 from homeassistant.core import callback
-from homeassistant.helpers.entity import DeviceInfo, Entity
+from homeassistant.helpers.entity import DeviceInfo, Entity, EntityCategory
 
 from .bluetooth_coordinator import VolcanoBTManager
 from .const import DOMAIN
@@ -39,3 +39,14 @@ class VolcanoEntity(Entity):
     @callback
     def _handle_update(self) -> None:
         self.async_write_ha_state()
+
+
+class StandbySetting(VolcanoEntity):
+    """Home Assistant stores these per device, even while Bluetooth is offline."""
+
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_has_entity_name = True
+
+    @property
+    def available(self) -> bool:
+        return True

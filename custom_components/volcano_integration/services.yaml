@@ -37,6 +37,102 @@ disconnect:
         device:
           integration: volcano_integration
 
+wake_display:
+  name: Wake display
+  description: Restore the active brightness. If idle, restart the timer. With zero delay the display stays awake until the next activity. Requires Auto Standby.
+  fields:
+    device_id:
+      name: Device
+      description: Choose a device if you have more than one Volcano.
+      selector:
+        device:
+          integration: volcano_integration
+
+enter_standby:
+  name: Enter standby
+  description: Dim the display now. Auto Standby must be enabled and both heat and air must be off.
+  fields:
+    device_id:
+      name: Device
+      description: Choose a device if you have more than one Volcano.
+      selector:
+        device:
+          integration: volcano_integration
+
+restart_standby_countdown:
+  name: Restart standby countdown
+  description: Wake the idle display and start the full Auto Standby delay. Requires a delay above zero with heat and air off.
+  fields:
+    device_id:
+      name: Device
+      description: Choose a device if you have more than one Volcano.
+      selector:
+        device:
+          integration: volcano_integration
+
+wait_until_connected:
+  name: Wait until connected
+  description: Wait for a Bluetooth connection and the initial readings. This does not start a connection.
+  fields:
+    device_id:
+      name: Device
+      description: Choose a device if you have more than one Volcano.
+      selector:
+        device:
+          integration: volcano_integration
+    timeout:
+      name: Timeout
+      description: How long to wait before the action fails.
+      default: 180
+      selector:
+        number:
+          min: 1
+          max: 900
+          step: 1
+          unit_of_measurement: "s"
+
+wait_for_temperature:
+  name: Wait for target temperature
+  description: Wait for a fresh reading at or above the current target. Stops with an error if the target changes or Bluetooth disconnects.
+  fields:
+    device_id:
+      name: Device
+      description: Choose a device if you have more than one Volcano.
+      selector:
+        device:
+          integration: volcano_integration
+    timeout:
+      name: Timeout
+      description: How long to wait before the action fails.
+      default: 300
+      selector:
+        number:
+          min: 1
+          max: 900
+          step: 1
+          unit_of_measurement: "s"
+
+wait_until_outputs_off:
+  name: Wait until heat and air are off
+  description: Wait until the Volcano reports that heat and air are both off. This does not switch them off.
+  fields:
+    device_id:
+      name: Device
+      description: Choose a device if you have more than one Volcano.
+      selector:
+        device:
+          integration: volcano_integration
+    timeout:
+      name: Timeout
+      description: How long to wait before the action fails.
+      default: 300
+      selector:
+        number:
+          min: 1
+          max: 900
+          step: 1
+          unit_of_measurement: "s"
+
 pump_on:
   name: Turn on air
   description: Start the air pump.

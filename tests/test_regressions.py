@@ -423,7 +423,8 @@ async def test_failed_setup_cleans_partial_entities_and_can_reload(hass, entry, 
         try:
             reloaded = entry.runtime_data
             assert reloaded is not original
-            assert len(reloaded._listeners) == listener_count
+            # Only a successful platform setup subscribes to automation events.
+            assert len(reloaded._listeners) == listener_count + 1
             assert not original._listeners
         finally:
             await hass.config_entries.async_unload(entry.entry_id)

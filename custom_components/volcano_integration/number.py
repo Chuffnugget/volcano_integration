@@ -1,9 +1,15 @@
-"""Target temperature, display brightness and auto shutoff."""
+"""Device controls and Home Assistant's display standby settings."""
 
 from dataclasses import dataclass
 
-from homeassistant.components.number import NumberDeviceClass, NumberEntity, NumberEntityDescription
+from homeassistant.components.number import (
+    NumberDeviceClass,
+    NumberEntity,
+    NumberEntityDescription,
+    NumberMode,
+)
 from homeassistant.const import UnitOfTemperature, UnitOfTime
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.entity import EntityCategory
 
 from .const import (
@@ -17,7 +23,8 @@ from .const import (
     UUID_HEATER_SETPOINT,
     UUID_LED_BRIGHTNESS,
 )
-from .entity import VolcanoEntity
+from .entity import StandbySetting, VolcanoEntity
+from .standby import MAX_STANDBY_DELAY
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -76,9 +83,61 @@ NUMBERS = (
 )
 
 
+STANDBY_NUMBERS = (
+    NumberEntityDescription(
+        key="standby_brightness",
+        name="Standby brightness",
+        icon="mdi:brightness-4",
+        native_min_value=MIN_BRIGHTNESS,
+        native_max_value=MAX_BRIGHTNESS,
+        native_unit_of_measurement="%",
+    ),
+    NumberEntityDescription(
+        key="active_brightness",
+        name="Active brightness",
+        icon="mdi:brightness-7",
+        native_min_value=MIN_BRIGHTNESS,
+        native_max_value=MAX_BRIGHTNESS,
+        native_unit_of_measurement="%",
+    ),
+    NumberEntityDescription(
+        key="standby_delay",
+        name="Standby delay",
+        icon="mdi:timer-sand",
+        native_min_value=0,
+        native_max_value=MAX_STANDBY_DELAY,
+        # Keep the display timer in minutes regardless of HA's duration preferences.
+        native_unit_of_measurement=UnitOfTime.MINUTES,
+    ),
+)
+
+
 async def async_setup_entry(hass, entry, async_add_entities) -> None:
     manager = entry.runtime_data
-    async_add_entities(VolcanoNumber(manager, entry, description) for description in NUMBERS)
+    async_add_entities(
+        [VolcanoNumber(manager, entry, desc) for desc in NUMBERS]
+        + [StandbyNumber(manager, entry, desc) for desc in STANDBY_NUMBERS]
+    )
+
+
+class StandbyNumber(StandbySetting, NumberEntity):
+    """Local display preferences never write to the Volcano's auto shutoff setting."""
+
+    _attr_mode = NumberMode.SLIDER
+    _attr_native_step = 1
+
+    def __init__(self, manager, entry, description: NumberEntityDescription) -> None:
+        super().__init__(manager, entry, description.key)
+        self.entity_description = description
+
+    @property
+    def native_value(self) -> int | None:
+        return getattr(self.manager.standby, self.entity_description.key)
+
+    async def async_set_native_value(self, value: float) -> None:
+        if not self.native_min_value <= value <= self.native_max_value:
+            raise ServiceValidationError(f"Invalid value for {self.entity_description.name}")
+        self.manager.standby.configure(**{self.entity_description.key: round(value)})
 
 
 class VolcanoNumber(VolcanoEntity, NumberEntity):

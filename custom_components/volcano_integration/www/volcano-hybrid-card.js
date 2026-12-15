@@ -7,6 +7,7 @@ const EXTRA_OPTIONS = {
   show_brightness: "Show brightness",
   show_auto_shutoff: "Show auto shutoff",
   show_vibration: "Show vibration",
+  show_auto_standby: "Show Auto Standby",
   show_stop_all: "Show Stop all",
   show_script_buttons: "Show script buttons",
   show_temperature_presets: "Show temperature presets",
@@ -131,8 +132,23 @@ const OPTIONAL_ROLES = {
   brightness: ["number", "led_brightness_number"],
   shutoff: ["number", "auto_shutoff_minutes"],
   vibration: ["switch", "vibration"],
+  auto_standby: ["switch", "auto_standby"],
+  active_brightness: ["number", "active_brightness"],
+  standby_brightness: ["number", "standby_brightness"],
+  standby_delay: ["number", "standby_delay"],
+  standby_status: ["sensor", "standby_status"],
 };
-const SETTING_LABELS = { brightness: "brightness", shutoff: "auto shutoff", vibration: "vibration" };
+const STANDBY_SLIDERS = ["active_brightness", "standby_brightness", "standby_delay"];
+const SETTING_LABELS = {
+  brightness: "display brightness", shutoff: "auto shutoff", vibration: "vibration",
+  auto_standby: "Auto Standby", active_brightness: "active brightness",
+  standby_brightness: "standby brightness", standby_delay: "standby delay",
+};
+
+// These controls edit Home Assistant preferences even when Bluetooth is offline.
+function isStandbySetting(role) {
+  return role === "auto_standby" || STANDBY_SLIDERS.includes(role);
+}
 const SEGMENTS = ["abcedf", "bc", "abged", "abgcd", "fgbc", "afgcd", "afgecd", "abc", "abcdefg", "abfgcd"];
 const SEGMENT_PATHS = {
   a: "M7 2H27L31 6 27 10H7L3 6Z",
@@ -281,13 +297,13 @@ const STYLE = `
     border-radius:14px; background:color-mix(in srgb,var(--status_background) 45%,var(--card_background));
     color:var(--button_text); font:13px/1.4 Arial,sans-serif; }
   .extra-row { min-width:0; }
-  .brightness-row, .stop-row, .scripts-row, .presets-row { grid-column:1/-1; }
+  .brightness-row, .stop-row, .scripts-row, .presets-row, .standby-row { grid-column:1/-1; }
   .setting-heading { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:4px; }
   .setting-label { display:flex; align-items:center; gap:7px; min-width:0; font-size:12px; font-weight:500; }
   .setting-icon { width:16px; height:16px; flex-shrink:0; fill:none; stroke:var(--status_text);
     stroke-width:1.6; stroke-linecap:round; stroke-linejoin:round; }
   .setting-value { color:var(--status_text); font-size:12px; font-variant-numeric:tabular-nums; }
-  .brightness-value { color:var(--active_text); font-size:13px; font-weight:600; }
+  .slider-value { color:var(--active_text); font-size:13px; font-weight:600; }
   .setting-note { display:block; color:var(--status_text); font-size:11px; line-height:1.5; }
   .adjuster { display:flex; align-items:center; gap:12px; }
   .extras button { position:static; display:flex; align-items:center; justify-content:center; flex-shrink:0;
@@ -296,7 +312,7 @@ const STYLE = `
   .extras button:hover:not(:disabled) { background:color-mix(in srgb,var(--hover) 12%,var(--button_background)); }
   .extras button:active:not(:disabled) { background:color-mix(in srgb,var(--pressed) 18%,var(--button_background)); }
   .extras button:disabled, .extras input:disabled { opacity:.4; }
-  .extras .brightness-decrease, .extras .brightness-increase { width:36px; height:36px; padding:0; font-size:22px; }
+  .extras .adjuster button { width:36px; height:36px; padding:0; font-size:22px; }
   .extras input { accent-color:var(--active_border); min-width:0; }
   .extras input:focus-visible { outline:2px solid var(--focus); outline-offset:3px; }
   .extras input[type=range] { appearance:none; -webkit-appearance:none; flex:1; width:100%; height:36px;
@@ -318,13 +334,21 @@ const STYLE = `
     font:500 24px/30px Arial,sans-serif; font-variant-numeric:tabular-nums; }
   .shutoff-value::-webkit-inner-spin-button, .shutoff-value::-webkit-outer-spin-button { -webkit-appearance:none; margin:0; }
   .shutoff-note, .vibration-note { margin-top:3px; }
-  .extras .vibration-toggle { position:relative; width:46px; height:28px; padding:0; border-radius:20px;
+  .extras button[role=switch] { position:relative; width:46px; height:28px; padding:0; border-radius:20px;
     background:color-mix(in srgb,var(--button_border) 23%,var(--button_background)); }
-  .vibration-toggle::after { content:""; position:absolute; width:20px; height:20px; left:3px; top:3px;
+  .extras button[role=switch]::after { content:""; position:absolute; width:20px; height:20px; left:3px; top:3px;
     border-radius:50%; background:var(--button_text); transition:transform .15s; }
-  .extras .vibration-toggle[aria-checked=true] { background:var(--active_border); }
-  .vibration-toggle[aria-checked=true]::after { transform:translateX(18px); }
+  .extras button[role=switch][aria-checked=true] { background:var(--active_border); }
+  .extras button[role=switch][aria-checked=true]::after { transform:translateX(18px); }
   .vibration-state { color:var(--status_text); font-size:12px; }
+  .standby-row { padding:12px; background:color-mix(in srgb,var(--button_border) 5%,transparent); border-radius:10px; }
+  .standby-title { display:flex; align-items:center; gap:8px; font-weight:600; }
+  .standby-title svg { stroke:var(--active_text); }
+  .standby-row .slider { margin-top:10px; }
+  .standby-status { display:flex; align-items:center; justify-content:space-between; gap:6px; flex-wrap:wrap;
+    margin-top:8px; padding-top:10px; border-top:1px solid color-mix(in srgb,var(--button_border) 14%,transparent);
+    color:var(--status_text); font-size:12px; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+  .standby-status .error { color:var(--status_error); }
   .extras .stop-all { width:100%; gap:9px; font-weight:600; border-color:color-mix(in srgb,var(--active_border) 40%,transparent);
     color:var(--active_text); background:color-mix(in srgb,var(--active_background) 35%,transparent); }
   .stop-all svg { width:12px; height:12px; fill:currentColor; }
@@ -363,6 +387,22 @@ const STYLE = `
   .offline .key-label { fill:var(--offline_text); }
   @media (prefers-reduced-motion:reduce) { * { transition:none !important; } }
 `;
+
+function sliderMarkup(role, icon = "") {
+  const label = SETTING_LABELS[role];
+  const title = label[0].toUpperCase() + label.slice(1);
+  return `<div class="slider">
+    <div class="setting-heading">
+      <label class="setting-label" for="${role}">${icon}${title}</label>
+      <span class="${role}-value slider-value setting-value"></span>
+    </div>
+    <div class="adjuster">
+      <button class="${role}-decrease" aria-label="Decrease ${label}">−</button>
+      <input id="${role}" type="range" aria-label="${title}">
+      <button class="${role}-increase" aria-label="Increase ${label}">+</button>
+    </div>
+  </div>`;
+}
 
 const PANEL = `
   <ha-card>
@@ -421,15 +461,7 @@ const PANEL = `
     <div class="extras" id="extra-controls" hidden>
       <div class="extra-row presets-row" hidden><span class="setting-label">Temperature presets</span><div class="preset-grid"></div><span class="presets-empty setting-note" hidden>No presets selected. Choose them in the card editor.</span></div>
       <div class="extra-row brightness-row" hidden>
-        <div class="setting-heading">
-          <label class="setting-label" for="brightness"><svg class="setting-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2V4M12 20V22M2 12H4M20 12H22M5 5L6.5 6.5M17.5 17.5L19 19M5 19L6.5 17.5M17.5 6.5L19 5"/></svg>Brightness</label>
-          <span class="brightness-value setting-value"></span>
-        </div>
-        <div class="adjuster">
-          <button class="brightness-decrease" aria-label="Decrease display brightness">−</button>
-          <input id="brightness" type="range" min="0" max="100" step="1" aria-label="Display brightness">
-          <button class="brightness-increase" aria-label="Increase display brightness">+</button>
-        </div>
+        ${sliderMarkup("brightness", '<svg class="setting-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2V4M12 20V22M2 12H4M20 12H22M5 5L6.5 6.5M17.5 17.5L19 19M5 19L6.5 17.5M17.5 6.5L19 5"/></svg>')}
       </div>
       <div class="extra-row shutoff-row setting-tile" hidden>
         <label class="setting-label" for="shutoff"><svg class="setting-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="14" r="8"/><path d="M9 2H15M12 2V6M18 7L20 5M12 10V14L15 16"/></svg>Auto shutoff</label>
@@ -438,6 +470,15 @@ const PANEL = `
       <div class="extra-row vibration-row setting-tile" hidden>
         <span class="setting-label"><svg class="setting-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="4" width="8" height="16" rx="2"/><path d="M4 7L2 10 4 13 2 16M20 7L22 10 20 13 22 16"/></svg>Vibration</span>
         <div><div class="vibration-controls"><button class="vibration-toggle" role="switch" aria-label="Vibration" aria-checked="false"></button><span class="vibration-state">Off</span></div><span class="vibration-note setting-note" hidden></span></div>
+      </div>
+      <div class="extra-row standby-row" role="group" aria-labelledby="standby-title" hidden>
+        <div class="setting-heading">
+          <span class="standby-title" id="standby-title"><svg class="setting-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 13A9 9 0 0 1 11 3a9 9 0 1 0 10 10Z"/></svg>Auto Standby</span>
+          <button class="standby-toggle" role="switch" aria-labelledby="standby-title" aria-describedby="standby-description" aria-checked="false"></button>
+        </div>
+        <span id="standby-description" class="setting-note">Dims the display only. Auto shutoff stays unchanged.</span>
+        ${STANDBY_SLIDERS.map(role => sliderMarkup(role)).join("")}
+        <div class="standby-status"><span>Status</span><span class="standby-state"></span></div>
       </div>
       <div class="extra-row scripts-row" hidden>
         <span class="setting-label">Scripts</span>
@@ -460,12 +501,18 @@ class VolcanoHybridCard extends HTMLElement {
     this.shadowRoot.innerHTML = `<style>${STYLE}</style>${PANEL}`;
     this._entities = {};
     this._generation = 0;
+    this._startRevision = 0;
+    this._outputRevision = { heat: 0, air: 0 };
     this._scriptRequests = new Map();
     this._scriptErrors = new Map();
     this._scriptNodes = new Map();
     this._presetNodes = new Map();
+    this._sliderDrafts = {};
     this._stopRepeat = () => this._stopHold();
-    this._visibilityChanged = () => { if (document.hidden) this._stopHold(); };
+    this._visibilityChanged = () => {
+      if (document.hidden) this._stopHold();
+      this._renderStandbyStatus();
+    };
     for (const action of ["decrease", "increase", "heat", "air", "power"]) {
       const button = this.shadowRoot.querySelector(`button.${action}`);
       if (action === "decrease" || action === "increase") {
@@ -484,11 +531,19 @@ class VolcanoHybridCard extends HTMLElement {
         // Pointer presses already ran on pointerdown. Keep keyboard and screen reader clicks.
         button.addEventListener("click", event => { if (event.detail === 0) this._adjustTemperature(action); });
       } else {
-        const intent = () => action === "power" ? this._powerAction() : this._state(action)?.state;
+        const intent = () => {
+          if (action === "power") return this._powerAction();
+          return this._startIntent(this._state(action)?.state === "OFF", action);
+        };
         this._bindPress(button, intent, () => this._action(action));
       }
     }
     this._bindExtraControls();
+  }
+
+  _startIntent(starting, role) {
+    // OFF can look identical before a press and after Stop all or a reconnect.
+    return starting ? `${this._startRevision}:${this._outputRevision[role] ?? 0}` : "stop";
   }
 
   _bindPress(button, intent, activate) {
@@ -520,36 +575,7 @@ class VolcanoHybridCard extends HTMLElement {
     root.querySelector(".temperature-cancel").addEventListener("click", () => this._closeTemperatureEntry());
     root.querySelector(".extras-toggle").addEventListener("click", () => { this._extrasExpanded = !this._extrasExpanded; this._renderExtras(); });
     const shutoff = root.querySelector("#shutoff");
-    const brightness = root.querySelector("#brightness");
-    // Returning to the original value skips change. A real drag commits after pointerup.
-    let initialBrightness;
-    const discardBrightness = () => {
-      this._brightnessDraft = null;
-      this._renderExtras();
-    };
-    brightness.addEventListener("pointerdown", () => {
-      shutoff.blur();
-      initialBrightness = brightness.value;
-    });
-    brightness.addEventListener("pointerup", () => {
-      if (this._brightnessDraft === initialBrightness) discardBrightness();
-    });
-    brightness.addEventListener("pointercancel", discardBrightness);
-    brightness.addEventListener("input", () => {
-      this._brightnessDraft = brightness.value;
-      root.querySelector(".brightness-value").textContent = `${brightness.value}%`;
-      this._setBrightnessFill(brightness);
-    });
-    brightness.addEventListener("change", () => {
-      this._brightnessDraft = null;
-      this._setSetting("brightness", brightness.value);
-    });
-    for (const [key, delta] of [["decrease", -1], ["increase", 1]]) {
-      this._bindPress(root.querySelector(`.brightness-${key}`), () => this._entities.brightness, () => {
-        const setting = this._numberSetting("brightness");
-        if (setting) this._setSetting("brightness", setting.value + delta * setting.step);
-      });
-    }
+    for (const role of ["brightness", ...STANDBY_SLIDERS]) this._bindSlider(role);
     shutoff.addEventListener("input", () => {
       this._shutoffDraft = shutoff.value;
       shutoff.style.width = `${Math.max(3, shutoff.value.length)}ch`;
@@ -571,9 +597,62 @@ class VolcanoHybridCard extends HTMLElement {
       this._shutoffDraft = null;
       this._setSetting("shutoff", Math.max(setting.min, Math.min(setting.max, next)));
     });
-    this._bindPress(root.querySelector(".vibration-toggle"), () => this._state("vibration")?.state,
-      () => this._setSetting("vibration", this._state("vibration")?.state !== "on"));
+    for (const [selector, role] of [[".vibration-toggle", "vibration"], [".standby-toggle", "auto_standby"]]) {
+      this._bindPress(root.querySelector(selector), () => `${this._entities[role]}:${this._state(role)?.state}`,
+        () => this._setSetting(role, this._state(role)?.state !== "on"));
+    }
     this._bindPress(root.querySelector(".stop-all"), () => this._config.stop_all_entities?.join(), () => this._stopAll());
+  }
+
+  _bindSlider(role) {
+    const root = this.shadowRoot;
+    const slider = root.getElementById(role);
+    let drag;
+    const discard = () => {
+      delete this._sliderDrafts[role];
+      this._renderExtras();
+    };
+    slider.addEventListener("pointerdown", () => {
+      root.querySelector("#shutoff").blur();
+      drag = { initial: slider.value, entity: this._entities[role], connection: this._connection,
+        unset: this._numberSetting(role)?.value === null };
+    });
+    slider.addEventListener("pointerup", () => {
+      // An unset slider already sits at the minimum, so selecting it fires no change.
+      if (drag?.unset && slider.value === slider.min && drag.entity === this._entities[role] &&
+          drag.connection === this._connection && this._numberSetting(role)?.value === null) {
+        delete this._sliderDrafts[role];
+        this._setSetting(role, slider.min);
+      }
+      // Returning to the original value skips change. A drag commits after pointerup.
+      if (this._sliderDrafts[role] === drag?.initial) discard();
+      drag = null;
+    });
+    slider.addEventListener("keydown", event => {
+      if (event.key === "Home" && !event.repeat && this._numberSetting(role)?.value === null) {
+        event.preventDefault();
+        this._setSetting(role, slider.min);
+      }
+    });
+    slider.addEventListener("pointercancel", () => { drag = null; discard(); });
+    slider.addEventListener("input", () => {
+      if (drag && (drag.entity !== this._entities[role] || drag.connection !== this._connection)) {
+        discard(); return;
+      }
+      this._sliderDrafts[role] = slider.value;
+      this._sliderValue(role, slider, slider.value);
+    });
+    slider.addEventListener("change", () => {
+      if (this._sliderDrafts[role] == null) { discard(); return; }
+      delete this._sliderDrafts[role];
+      this._setSetting(role, slider.value);
+    });
+    for (const [key, delta] of [["decrease", -1], ["increase", 1]]) {
+      this._bindPress(root.querySelector(`.${role}-${key}`), () => this._entities[role], () => {
+        const setting = this._numberSetting(role);
+        if (setting?.value != null) this._setSetting(role, setting.value + delta * setting.step);
+      });
+    }
   }
 
   static async getConfigElement() {
@@ -592,7 +671,8 @@ class VolcanoHybridCard extends HTMLElement {
   getCardSize() {
     if (this._config?.collapse_extras && !this._extrasExpanded) return 4;
     const scriptRows = this._config?.show_script_buttons ? Math.ceil(scriptButtons(this._config).filter(item => item.show).length / 2) : 0;
-    return 3 + Object.keys(EXTRA_OPTIONS).filter(key => this._config?.[key]).length + Math.max(0, scriptRows - 1);
+    const extras = Object.keys(EXTRA_OPTIONS).filter(key => this._config?.[key]).length;
+    return 3 + extras + (this._config?.show_auto_standby ? 4 : 0) + Math.max(0, scriptRows - 1);
   }
   getGridOptions() { return { columns: 12, rows: "auto", min_columns: 6 }; }
 
@@ -634,6 +714,8 @@ class VolcanoHybridCard extends HTMLElement {
     this._resolve();
   }
   disconnectedCallback() {
+    clearTimeout(this._standbyTimer);
+    this._standbyTimer = null;
     window.removeEventListener("blur", this._stopRepeat);
     document.removeEventListener("visibilitychange", this._visibilityChanged);
     this._unsubscribe();
@@ -668,11 +750,15 @@ class VolcanoHybridCard extends HTMLElement {
       const entries = registry.filter(entry => entry.device_id === this._config.device && entry.platform === DOMAIN && !entry.disabled_by);
       const missing = [];
       const timer = this._entities.shutoff;
+      const previous = this._entities;
       this._entities = Object.fromEntries(Object.entries({ ...ROLES, ...OPTIONAL_ROLES }).map(([role, [domain, key, label]]) => {
         const entity = entries.find(entry => entry.entity_id.startsWith(`${domain}.`) && entry.unique_id?.startsWith(`volcano_${key}_`));
         if (label && !entity) missing.push(label);
         return [role, entity?.entity_id];
       }));
+      for (const role of Object.keys(this._sliderDrafts)) {
+        if (previous[role] !== this._entities[role]) delete this._sliderDrafts[role];
+      }
       if (this._savingShutoff() && timer !== this._entities.shutoff) {
         this._resetActions();
         this._error = "Auto shutoff control changed. Check the settings and try again.";
@@ -778,9 +864,10 @@ class VolcanoHybridCard extends HTMLElement {
   }
 
   _resetActions({ device = this._config?.device, stopping = false } = {}) {
+    this._startRevision++;
     this._closeTemperatureEntry();
     this._scriptErrors.clear();
-    this._brightnessDraft = null;
+    this._sliderDrafts = {};
     this._shutoffDraft = null;
     // Stop all supersedes heat and air. Ordinary edits leave HA commands in flight.
     const keepOutputs = !stopping && device === this._config?.device;
@@ -951,6 +1038,8 @@ class VolcanoHybridCard extends HTMLElement {
       this._stopping = null;
     }
     const connected = this._connected();
+    if (this._wasConnected && !connected) this._startRevision++;
+    this._wasConnected = connected;
     const displayUnit = this._unit();
     if (this._temperatureDraft && !this._validTargetRequest(this._temperatureDraft)) {
       this._closeTemperatureEntry();
@@ -965,14 +1054,16 @@ class VolcanoHybridCard extends HTMLElement {
       : this._pending && this._state(this._pending.role)?.state;
     const tolerance = this._pending?.role === "target" ? 0.11
       : Math.min(0.11, (this._numberSetting(this._pending?.role)?.step ?? 0) / 2);
-    const confirmed = ["target", "brightness", "shutoff"].includes(this._pending?.role)
+    const confirmed = typeof this._pending?.expected === "number"
       ? pendingState != null && pendingState !== "" && Number.isFinite(Number(pendingState)) && Math.abs(Number(pendingState) - this._pending.expected) < tolerance
       : this._pending && pendingState === this._pending.expected;
     const next = this._queuedSetting;
-    if (next && (!connected || this._registryError || this._entities[next.role] !== next.entity ||
+    if (next && ((!connected && !isStandbySetting(next.role)) || this._registryError || this._entities[next.role] !== next.entity ||
         this._state(next.role)?.state !== next.state)) this._queuedSetting = null;
-    const followUp = confirmed && this._pending.role === "shutoff" && this._queuedSetting;
-    if (confirmed || (!connected && this.isConnected && !this._loading)) {
+    // Local preferences can still follow a timer save when BLE drops before readback.
+    const lostDevice = this._pending && !connected && !isStandbySetting(this._pending.role) && this.isConnected && !this._loading;
+    const followUp = (confirmed || lostDevice) && this._pending.role === "shutoff" && this._queuedSetting;
+    if (confirmed || lostDevice) {
       clearTimeout(this._confirmationTimer);
       this._pending = null;
       this._queuedSetting = null;
@@ -992,6 +1083,9 @@ class VolcanoHybridCard extends HTMLElement {
       root.querySelector(`.${role}-label`).classList.toggle("active", active);
       root.querySelector(`.${role}-icon`).classList.toggle("active", active);
       const button = root.querySelector(`button.${role}`);
+      // A physical button or another dashboard may have stopped this output
+      // since pointerdown, even if it is OFF again when the press ends.
+      if (!active && button.getAttribute("aria-pressed") === "true") this._outputRevision[role]++;
       button.setAttribute("aria-pressed", String(active));
       button.disabled = !connected || !this._canToggle(role) || Boolean(this._registryError) || this._actionBlocked(role);
     }
@@ -1032,7 +1126,10 @@ class VolcanoHybridCard extends HTMLElement {
 
   _numberSetting(role) {
     const state = this._state(role);
-    if (!this._connected() || !state || ["", "unknown", "unavailable"].includes(state.state)) return null;
+    if (!state || (!this._connected() && !isStandbySetting(role))) return null;
+    // Before the first connection the user may choose an active level explicitly.
+    const unset = role === "active_brightness" && state.state === "unknown";
+    if (!unset && ["", "unknown", "unavailable"].includes(state.state)) return null;
     const { unit_of_measurement = "" } = state.attributes;
     let { min, max, step = 1 } = state.attributes;
     let value = Number(state.state);
@@ -1046,8 +1143,9 @@ class VolcanoHybridCard extends HTMLElement {
         if (factor !== 1) minutes = native[0];
       }
     }
-    if (![value, min, max, step].every(Number.isFinite) || min > max || step <= 0) return null;
-    if (value < min || value > max) return null;
+    if (![min, max, step].every(Number.isFinite) || min > max || step <= 0) return null;
+    if (unset) return { value: null, min, max, step, unit: unit_of_measurement };
+    if (!Number.isFinite(value) || value < min || value > max) return null;
     if (role === "shutoff") {
       const steps = (value - min) / step;
       if (Math.abs(steps - Math.round(steps)) > 0.0001) return null;
@@ -1055,10 +1153,55 @@ class VolcanoHybridCard extends HTMLElement {
     return { value, min, max, step, unit: unit_of_measurement, minutes };
   }
 
-  _setBrightnessFill(slider) {
+  _sliderValue(role, slider, value, unavailable = false) {
+    const text = unavailable ? "Unavailable" : value == null ? "Not set" :
+      role === "standby_delay" ? (Number(value) === 0 ? "Immediate" : `${value} min`) : `${value}%`;
+    this.shadowRoot.querySelector(`.${role}-value`).textContent = text;
+    slider.setAttribute("aria-valuetext", text);
     const min = Number(slider.min), max = Number(slider.max);
     const percent = max > min ? Math.max(0, Math.min(100, (Number(slider.value) - min) / (max - min) * 100)) : 0;
     slider.style.setProperty("--brightness-position", `${percent}%`);
+  }
+
+  _renderSlider(role, busy) {
+    const root = this.shadowRoot;
+    const slider = root.getElementById(role);
+    const setting = this._numberSetting(role);
+    if (!setting || busy) delete this._sliderDrafts[role];
+    const value = this._sliderDrafts[role] ?? setting?.value;
+    if (setting) {
+      Object.assign(slider, { min: setting.min, max: setting.max, step: setting.step, value: value ?? setting.min });
+    } else slider.value = slider.min || "0";
+    this._sliderValue(role, slider, value, !setting);
+    slider.disabled = busy || !setting;
+    root.querySelector(`.${role}-decrease`).disabled = busy || value == null || value <= setting.min;
+    root.querySelector(`.${role}-increase`).disabled = busy || value == null || value >= setting.max;
+  }
+
+  _renderStandbyStatus() {
+    clearTimeout(this._standbyTimer);
+    this._standbyTimer = null;
+    if (!this.isConnected || !this._config?.show_auto_standby || document.hidden ||
+        (this._config.collapse_extras && !this._extrasExpanded)) return;
+    const state = this._state("standby_status");
+    const error = state?.attributes.error;
+    const output = this.shadowRoot.querySelector(".standby-state");
+    const enabled = this._state("auto_standby")?.state;
+    let status = "Unavailable";
+    if (enabled === "off") status = "Disabled";
+    else if (enabled === "on" && ["DISCONNECTED", "CONNECTING"].includes(this._state("connection")?.state)) status = "Bluetooth disconnected";
+    else if (enabled === "on" && ["Active", "Idle", "Standby"].includes(state?.state)) {
+      status = state.state;
+      // HA owns the deadline. Expiry alone doesn't confirm the display has dimmed.
+      const remaining = Date.parse(state.attributes.standby_at) - Date.now();
+      if (!error && status === "Idle" && remaining > 0) {
+        const seconds = Math.ceil(remaining / 1000);
+        status = `Standby in ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+        this._standbyTimer = setTimeout(() => this._renderStandbyStatus(), remaining % 1000 || 1000);
+      }
+    }
+    output.classList.toggle("error", Boolean(error));
+    output.textContent = error || status;
   }
 
   _renderExtras() {
@@ -1075,18 +1218,16 @@ class VolcanoHybridCard extends HTMLElement {
     for (const [role, option] of [["brightness", "brightness"], ["shutoff", "auto_shutoff"], ["vibration", "vibration"], ["stop", "stop_all"], ["scripts", "script_buttons"], ["presets", "temperature_presets"]]) {
       root.querySelector(`.${role}-row`).hidden = !this._config[`show_${option}`];
     }
-    const brightness = this._numberSetting("brightness");
-    const slider = root.querySelector("#brightness");
-    if (!brightness || busy) this._brightnessDraft = null;
-    if (brightness) {
-      Object.assign(slider, { min: brightness.min, max: brightness.max, step: brightness.step,
-        value: this._brightnessDraft ?? brightness.value });
+    this._renderSlider("brightness", busy);
+    root.querySelector(".standby-row").hidden = !this._config.show_auto_standby;
+    if (this._config.show_auto_standby) {
+      const state = this._state("auto_standby")?.state;
+      const toggle = root.querySelector(".standby-toggle");
+      toggle.disabled = busy || !["on", "off"].includes(state);
+      toggle.setAttribute("aria-checked", String(state === "on"));
+      for (const role of STANDBY_SLIDERS) this._renderSlider(role, busy);
     }
-    this._setBrightnessFill(slider);
-    slider.disabled = !brightness || busy;
-    root.querySelector(".brightness-value").textContent = brightness ? `${this._brightnessDraft ?? brightness.value}%` : "Unavailable";
-    root.querySelector(".brightness-decrease").disabled = !brightness || busy || brightness.value <= brightness.min;
-    root.querySelector(".brightness-increase").disabled = !brightness || busy || brightness.value >= brightness.max;
+    this._renderStandbyStatus();
     const shutoff = this._numberSetting("shutoff");
     const input = root.querySelector("#shutoff");
     const timerBusy = busy || this._savingShutoff();
@@ -1152,7 +1293,7 @@ class VolcanoHybridCard extends HTMLElement {
         button = document.createElement("button");
         button.type = "button"; button.className = "script-run"; button.dataset.entity = entity;
         button.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 4.5v15l12-7.5Z"/></svg><span class="script-copy"><span class="script-name"></span><span class="script-state" aria-live="polite"></span></span>';
-        this._bindPress(button, () => this._scriptRunning(entity), () => {
+        this._bindPress(button, () => this._startIntent(!this._scriptRunning(entity)), () => {
           if (this._scriptRunning(entity)) this._stopScript(entity);
           else this._runScript(entity);
         });
@@ -1262,13 +1403,14 @@ class VolcanoHybridCard extends HTMLElement {
     });
   }
 
-  async _setSetting(role, rawValue) {
-    if (this._settingsBlocked() || !this._connected()) { this._render(); return; }
-    const option = role === "shutoff" ? "auto_shutoff" : role;
+  async _setSetting(role, rawValue, previousError = "") {
+    const standby = isStandbySetting(role);
+    if (this._settingsBlocked() || (!standby && !this._connected())) { this._render(); return; }
+    const option = standby ? "auto_standby" : role === "shutoff" ? "auto_shutoff" : role;
     if (!this._config[`show_${option}`]) return;
     const entity = this._entities[role];
     let domain, service, data, expected;
-    if (role === "vibration") {
+    if (role === "vibration" || role === "auto_standby") {
       if (!["on", "off"].includes(this._state(role)?.state)) return;
       domain = "switch"; service = rawValue ? "turn_on" : "turn_off";
       data = { entity_id: entity }; expected = rawValue ? "on" : "off";
@@ -1288,26 +1430,33 @@ class VolcanoHybridCard extends HTMLElement {
         this._error = `Choose ${SETTING_LABELS[role]} from ${setting.min} to ${setting.max} ${setting.unit}, in steps of ${setting.step}.`;
         this._render(); return;
       }
-      if (Math.abs(value - setting.value) < setting.step / 2) { this._render(); return; }
+      if (setting.value != null && Math.abs(value - setting.value) < setting.step / 2) { this._render(); return; }
       domain = "number"; service = "set_value"; data = { entity_id: entity, value }; expected = value;
     }
     if (this._savingShutoff()) {
-      if (role === "brightness" || role === "vibration") {
+      if (role !== "shutoff") {
         this._queuedSetting = { role, rawValue, entity, state: this._state(role).state };
         this._render();
       }
       return;
     }
     const token = this._commandToken = { role };
-    this._busy = true; this._busyMessage = `Setting ${SETTING_LABELS[role]}…`; this._error = "";
+    this._busy = true; this._busyMessage = `Setting ${SETTING_LABELS[role]}…`; this._error = previousError;
     this._render();
     try {
       await this._hass.callService(domain, service, data);
       if (this._commandToken === token && this.isConnected && this._entities[role] === entity) this._waitForConfirmation({ role, expected });
     } catch (error) {
       if (this._commandToken === token) {
+        const next = this._queuedSetting;
         this._cancelSettings();
-        this._error = error.message || "Setting failed. Check the Bluetooth connection.";
+        this._error = [previousError, error.message || "Setting failed. Check the Bluetooth connection."].filter(Boolean).join(" ");
+        // A failed device timer save must not discard an independent HA preference.
+        if (isStandbySetting(next?.role)) {
+          this._commandToken = null;
+          this._busy = false;
+          this._setSetting(next.role, next.rawValue, this._error);
+        }
       }
     } finally {
       if (this._commandToken === token) { this._commandToken = null; this._busy = false; this._render(); }
@@ -1426,6 +1575,7 @@ class VolcanoHybridCardEditor extends HTMLElement {
         ...EXTRA_OPTIONS, collapse_extras: "Collapse extra controls", stop_all_entities: "Related scripts and automations" })[schema.name] || schema.name;
       this._form.computeHelper = schema => ({
         temperature_acceleration: "Higher values speed up + and − sooner when held. Use 0% for a steady speed. Default is 100%.",
+        show_auto_standby: "Display brightness and idle delay only. The Volcano’s auto shutoff is separate.",
         collapse_extras: "Tap Extra controls to show the settings below the panel.",
         show_temperature_presets: "170–230 °C in 5 °C steps, or 338–446 °F in 9 °F steps.",
         stop_all_entities: "Stop all cancels runs of the selected scripts and automations before turning off heat and air. Automations stay enabled and Bluetooth stays connected.",

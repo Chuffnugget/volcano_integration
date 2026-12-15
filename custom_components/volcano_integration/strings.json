@@ -18,6 +18,58 @@
       "already_configured": "This Volcano is already configured."
     }
   },
+  "device_automation": {
+    "trigger_type": {
+      "connected": "Bluetooth connected",
+      "disconnected": "Bluetooth disconnected",
+      "connection_lost": "Bluetooth connection lost unexpectedly",
+      "connection_lost_while_heating": "Bluetooth connection lost while heating",
+      "reconnected": "Bluetooth reconnected",
+      "connection_failed": "Bluetooth connection failed",
+      "shutdown_failed": "Heater or air pump shutdown could not be confirmed",
+      "session_started": "Session started",
+      "session_ended": "Session ended",
+      "heat_on": "Heater turned on",
+      "heat_off": "Heater turned off",
+      "air_on": "Air pump turned on",
+      "air_off": "Air pump turned off",
+      "outputs_off": "Heater and air pump both turned off",
+      "target_temperature_changed": "Target temperature changed",
+      "target_temperature_reached": "Target temperature reached",
+      "temperature_below_target": "Temperature fell below target by a set amount",
+      "temperature_stable": "Temperature stayed within range of target",
+      "temperature_unit_changed": "Temperature unit changed",
+      "brightness_changed": "Display brightness changed",
+      "auto_shutoff_changed": "Auto shutoff timer changed",
+      "vibration_on": "Vibration turned on",
+      "vibration_off": "Vibration turned off",
+      "auto_standby_enabled": "Auto Standby enabled",
+      "auto_standby_disabled": "Auto Standby disabled",
+      "idle_countdown_started": "Auto Standby countdown started",
+      "idle_countdown_cancelled": "Auto Standby countdown cancelled",
+      "idle_mode_triggered": "Display entered standby",
+      "display_woke": "Display woke up",
+      "standby_error": "Auto Standby failed"
+    },
+    "condition_type": {
+      "is_connected": "Bluetooth is connected",
+      "is_disconnected": "Bluetooth is disconnected",
+      "is_heating": "Heater is on",
+      "is_not_heating": "Heater is off",
+      "is_pumping_air": "Air pump is on",
+      "is_not_pumping_air": "Air pump is off",
+      "is_at_target_temperature": "Temperature is at or above target",
+      "is_active": "Heater or air pump is on",
+      "is_idle": "Volcano is idle",
+      "is_in_standby": "Display is in standby",
+      "auto_standby_enabled": "Auto Standby is enabled",
+      "auto_standby_disabled": "Auto Standby is disabled",
+      "uses_celsius": "Volcano uses Celsius",
+      "uses_fahrenheit": "Volcano uses Fahrenheit",
+      "vibration_on": "Vibration is on",
+      "vibration_off": "Vibration is off"
+    }
+  },
   "issues": {
     "legacy_configuration": {
       "title": "Check your Volcano’s Bluetooth address",

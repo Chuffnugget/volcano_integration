@@ -1,18 +1,26 @@
 """Volcano readings and connection status."""
 
 from dataclasses import dataclass
+from datetime import datetime, timedelta
+from math import ceil
 
+from homeassistant.components import bluetooth
 from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorEntity,
     SensorEntityDescription,
     SensorStateClass,
 )
-from homeassistant.const import UnitOfTemperature, UnitOfTime
+from homeassistant.const import SIGNAL_STRENGTH_DECIBELS_MILLIWATT, UnitOfTemperature, UnitOfTime
+from homeassistant.core import callback
 from homeassistant.helpers.entity import EntityCategory
+from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.restore_state import RestoreEntity
+from homeassistant.util import dt as dt_util
 
 from .const import BT_STATUS_CONNECTED, BT_STATUS_CONNECTING, BT_STATUS_DISCONNECTED
 from .entity import VolcanoEntity
+from .standby import STANDBY_STATES
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -112,9 +120,208 @@ SENSORS = (
 )
 
 
+HISTORY = (
+    ("last_connected", "Last connected"),
+    ("last_connection_failure", "Last connection failure"),
+    ("last_used", "Last used"),
+)
+
+
 async def async_setup_entry(hass, entry, async_add_entities) -> None:
     manager = entry.runtime_data
-    async_add_entities(VolcanoSensor(manager, entry, description) for description in SENSORS)
+    sensors = [VolcanoSensor(manager, entry, description) for description in SENSORS]
+    async_add_entities(
+        [
+            *sensors,
+            StandbyStatusSensor(manager, entry),
+            *(HistorySensor(manager, entry, key, name) for key, name in HISTORY),
+            SessionDuration(manager, entry, "session_duration"),
+            StandbyRemaining(manager, entry, "standby_remaining"),
+            TemperatureDifference(manager, entry, "temperature_difference"),
+            BluetoothSignal(manager, entry, "bluetooth_signal_strength"),
+            BluetoothAdapter(manager, entry, "bluetooth_adapter"),
+        ]
+    )
+
+
+class HistorySensor(VolcanoEntity, SensorEntity, RestoreEntity):
+    """Keep the most recent observation when Bluetooth or HA restarts."""
+
+    _attr_has_entity_name = True
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+
+    def __init__(self, manager, entry, key: str, name: str) -> None:
+        super().__init__(manager, entry, key)
+        self.key = key
+        self._attr_name = name
+        if key != "last_used":
+            self._attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    @property
+    def available(self) -> bool:
+        return True
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        previous = await self.async_get_last_state()
+        history = self.manager.activity
+        if not previous or getattr(history, self.key) is not None:
+            return
+        when = dt_util.parse_datetime(previous.state)
+        if when is not None and when.tzinfo is not None:
+            setattr(history, self.key, when)
+            if self.key == "last_connection_failure":
+                history.failure_reason = previous.attributes.get("reason")
+
+    @property
+    def native_value(self) -> datetime | None:
+        return getattr(self.manager.activity, self.key)
+
+    @property
+    def extra_state_attributes(self):
+        if self.key == "last_connection_failure" and self.manager.activity.failure_reason:
+            return {"reason": self.manager.activity.failure_reason}
+        return None
+
+
+class DurationSensor(VolcanoEntity, SensorEntity):
+    """Refresh elapsed time even when the device reports identical temperatures."""
+
+    _attr_has_entity_name = True
+    _attr_device_class = SensorDeviceClass.DURATION
+    _attr_native_unit_of_measurement = UnitOfTime.SECONDS
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(async_track_time_interval(self.hass, self._tick, timedelta(seconds=5)))
+
+    @callback
+    def _tick(self, now: datetime) -> None:
+        if self.available and (
+            self.manager.activity.session_start or self.manager.standby.standby_at
+        ):
+            self.async_write_ha_state()
+
+
+class SessionDuration(DurationSensor):
+    _attr_name = "Session duration"
+    _attr_icon = "mdi:timer-outline"
+
+    @property
+    def native_value(self) -> int | None:
+        state = self.manager.state
+        if not (state.heat_state or state.pump_state) and None in (
+            state.heat_state,
+            state.pump_state,
+        ):
+            return None
+        return self.manager.activity.elapsed()
+
+
+class StandbyRemaining(DurationSensor):
+    _attr_name = "Standby remaining"
+    _attr_icon = "mdi:timer-sand"
+
+    @property
+    def native_value(self) -> int | None:
+        if deadline := self.manager.standby.standby_at:
+            return max(0, ceil((deadline - dt_util.utcnow()).total_seconds()))
+        return 0 if self.manager.standby.status == "Standby" else None
+
+
+class TemperatureDifference(VolcanoEntity, SensorEntity):
+    """Signed difference. Never apply an absolute temperature conversion to an interval."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Temperature difference"
+    _attr_icon = "mdi:thermometer-lines"
+    _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
+    _attr_device_class = getattr(SensorDeviceClass, "TEMPERATURE_DELTA", None)
+    _attr_suggested_display_precision = 1
+    _attr_state_class = SensorStateClass.MEASUREMENT
+
+    @property
+    def native_value(self) -> float | None:
+        state = self.manager.state
+        if state.target_temperature is None or state.current_temperature is None:
+            return None
+        return round(state.target_temperature - state.current_temperature, 1)
+
+
+class BluetoothAdapter(VolcanoEntity, SensorEntity):
+    _attr_has_entity_name = True
+    _attr_name = "Bluetooth adapter"
+    _attr_icon = "mdi:bluetooth-connect"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    @property
+    def native_value(self) -> str | None:
+        return self.manager.activity.adapter
+
+
+class BluetoothSignal(VolcanoEntity, SensorEntity):
+    """HA's latest connectable advertisement, independent of the active BLE path."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Bluetooth signal strength"
+    _attr_device_class = SensorDeviceClass.SIGNAL_STRENGTH
+    _attr_native_unit_of_measurement = SIGNAL_STRENGTH_DECIBELS_MILLIWATT
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_should_poll = True
+
+    @property
+    def available(self) -> bool:
+        return self.native_value is not None
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        await self.async_update()
+
+    async def async_update(self) -> None:
+        try:
+            info = bluetooth.async_last_service_info(
+                self.hass, self.manager.bt_address.upper(), connectable=True
+            )
+        except (KeyError, RuntimeError):
+            # Bluetooth can be unavailable during HA startup or shutdown.
+            info = None
+        self._attr_native_value = info.rssi if info and info.rssi != 127 else None
+        self._attr_extra_state_attributes = {"source": info.source} if info else None
+
+
+class StandbyStatusSensor(VolcanoEntity, SensorEntity):
+    """Report a deadline so the card can count down without per-second HA updates."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Standby status"
+    _attr_icon = "mdi:brightness-auto"
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = STANDBY_STATES
+
+    def __init__(self, manager, entry) -> None:
+        super().__init__(manager, entry, "standby_status")
+
+    @property
+    def available(self) -> bool:
+        # Unavailable entities lose their attributes. Keep the error visible
+        # to the card even if the brightness change left the state unknown.
+        standby = self.manager.standby
+        return standby.status is not None or standby.error is not None
+
+    @property
+    def native_value(self) -> str | None:
+        return self.manager.standby.status
+
+    @property
+    def extra_state_attributes(self) -> dict[str, str]:
+        standby = self.manager.standby
+        attributes = {}
+        if standby.standby_at is not None:
+            attributes["standby_at"] = standby.standby_at.isoformat()
+        if standby.error:
+            attributes["error"] = standby.error
+        return attributes
 
 
 class VolcanoSensor(VolcanoEntity, SensorEntity):
