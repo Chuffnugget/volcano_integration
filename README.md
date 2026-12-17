@@ -38,12 +38,13 @@ You can rename the Volcano’s entities and use a separate card for each device.
 
 The top reading is the current temperature. Tap the lower reading to enter a
 target, or hold **−** or **+** to adjust it. Each step is one degree in the
-Volcano’s own unit. To switch between °C and °F, change **Temperature unit**
+Volcano’s own unit. To switch between °C and °F, change **Device temperature unit**
 on the device page or on the Volcano itself.
 
 **HEAT** and **AIR** toggle the heater and pump. The Bluetooth symbol lights up
 when Home Assistant is connected. **Power** connects, cancels a connection
-attempt or turns off both outputs before disconnecting.
+attempt or turns off both outputs before disconnecting. If one control is
+waiting for a reply, you can still switch the other output off or press **Power**.
 
 <details>
 <summary>Display symbols, keyboard controls and holding − or +</summary>
@@ -74,11 +75,11 @@ The extra controls are hidden by default. Turn on the ones you want below the
 display. **Collapse extra controls** folds them away until you tap the heading.
 
 - **Presets** from 170 to 230 °C in 5 °C steps (338 to 446 °F in 9 °F steps).
-  Pick the ones you use and give them names if you like.
+  The editor shows both units. The buttons use the Volcano’s setting.
 - **Brightness** with − and + buttons. Drag the slider to preview a value
   and release it to send the change.
-- **Auto shutoff** to edit the delay. If Home Assistant displays hours, the
-  card also shows the value in minutes.
+- **Auto shutoff** to set the Volcano’s timer in whole minutes, even if Home
+  Assistant shows hours on the device page.
 - **Auto Standby** to dim the display after a period of inactivity.
 - **Vibration** to turn the Volcano’s vibration on or off.
 - **Script buttons** to start or stop individual scripts.
@@ -93,18 +94,25 @@ that timer, the heater and the pump alone.
 
 Turn on **Show Auto Standby** in the card editor to add the switch, sliders
 and countdown. You can also find the settings on the device page under
-**Configuration**. Auto Standby starts off. Each Volcano has its own settings
+**Configuration**. **Automatically dim display** starts off. Each Volcano has its own settings
 and all cards for that Volcano share them.
 
 | Setting | Range | Default |
 | --- | --- | --- |
-| Active brightness | 0–100% | The Volcano’s current brightness when you enable standby |
-| Standby brightness | 0–100% | 10% |
-| Standby delay | 0–60 minutes | 5 minutes |
+| Normal display brightness | 0–100% | The Volcano’s current brightness when you enable standby |
+| Dimmed display brightness | 0% up to normal brightness | 10% or the normal level if lower |
+| Dim display after inactivity | 10 seconds to 5 minutes | 5 minutes |
 
-The countdown starts once the Volcano reports both heat and air off. Set
-the delay to **0 minutes** to dim immediately. A brightness of **0%** requests
-the display’s lowest setting. How dark it gets depends on the firmware.
+The countdown starts once the Volcano reports both heat and air off.
+The slider moves in one-second steps. In automations, use seconds for
+**Dim display after inactivity** (e.g. `90` for 1 minute 30 seconds).
+Use the **Enter standby** action to dim the display straight away.
+
+Changing **Current display brightness** while Auto Standby is on also sets
+**Normal display brightness**. The dimmed slider stops at that level.
+For example, lowering normal brightness to 5% temporarily limits a 10% preset
+to 5%. Raise normal brightness again and the 10% preset comes back.
+At **0%**, how dark the screen gets depends on the firmware.
 
 <details>
 <summary>When the display wakes and how the countdown works</summary>
@@ -113,13 +121,14 @@ the display’s lowest setting. How dark it gets depends on the firmware.
 - **Idle** means both are off. Changing the target wakes the display and
   restarts the countdown, including changes made on the Volcano once Home
   Assistant picks them up. Cooling down doesn’t reset the timer.
-- **Standby** means the display has dimmed. Starting heat or air wakes it.
-  Changing **Display brightness** while Auto Standby is enabled also sets
-  the active brightness for next time.
+- **Standby** means the display has dimmed. Heat, air, a new target or a manual
+  brightness change wakes it. Changing the delay while the display is dimmed
+  sets the length of the next countdown.
 - **Disabled** means Auto Standby is off. Switching it off restores the
   active brightness while connected.
 
-Home Assistant runs the timer, so you can close the dashboard. Bluetooth
+Changing vibration, auto shutoff or the temperature unit leaves the screen
+and countdown alone. Home Assistant runs the timer, so you can close the dashboard. Bluetooth
 must stay connected for Home Assistant to adjust the screen. If heat or air
 status is missing, the countdown stops. The **Standby status** sensor exposes
 the countdown deadline as `standby_at` while idle.
@@ -258,18 +267,18 @@ press **Connect** again or let a script connect for you.
 | --- | --- |
 | Current temperature | Shows the latest reading. Below 40 °C (104 °F) the Volcano may report no value. |
 | Heater temperature setpoint | 40–230 °C or 104–446 °F. The Volcano uses whole degrees in its display unit. |
-| Temperature unit | Changes °C or °F on the Volcano itself. |
+| Device temperature unit | Changes °C or °F on the Volcano itself. |
 | Heat and air | Separate on/off buttons and status sensors for the heater and pump. |
-| Display brightness | 0–100% on the Volcano’s screen. |
+| Current display brightness | 0–100% on the Volcano’s screen. |
 | Auto shutoff | The Volcano’s own shutoff timer, 30–360 minutes in one-minute steps. |
-| [Auto Standby](#auto-standby) | Display brightness and idle delay, 0–60 minutes. |
+| [Automatically dim display](#auto-standby) | Display brightness and idle delay, 10 seconds to 5 minutes. |
 | Vibration | On/off switch under **Configuration**. |
 | Bluetooth | Connect and disconnect buttons, connection status and the `connection_requested` attribute. |
 | Bluetooth adapter | The adapter or proxy carrying the connection, if Home Assistant reports it. |
 | Bluetooth signal strength | The latest connectable advertisement in dBm. Its `source` may be a different adapter or proxy. |
 | Last connected / Last connection failure | Timestamps of the latest successful and failed attempts. The failure includes a `reason` attribute. |
 | Session duration / Last used | Seconds of continuous heat or air use and the time Home Assistant first saw that session. |
-| Standby remaining | Seconds until the display dims. Zero in standby and unknown when there’s no countdown. |
+| Standby remaining | Seconds until the display dims. Updates every second for the last 30 seconds. Zero in standby and unknown when there’s no countdown. |
 | Temperature difference | Target minus current temperature. A negative value means the Volcano is above target. |
 | Device information | Firmware versions, serial number and operating time. |
 
@@ -290,7 +299,12 @@ For example, if Home Assistant uses °C and the Volcano uses °F, setting 177 °
 gives you 351 °F. The `set_temperature` action always takes Celsius.
 
 **Disconnect** stops retries. If connected, it turns off heat and air first.
-If the shutdown fails and Bluetooth is still available, you can retry.
+With Auto Standby enabled, it then tries to dim the screen once both are
+confirmed off. A brightness failure won’t prevent disconnection. Reconnecting
+restores normal brightness unless the display was adjusted while disconnected.
+A dropped link or reload won’t request a dim.
+If the Volcano reports heat or air back on during the brightness check,
+Home Assistant keeps the connection open and reports that Disconnect failed.
 If you want both off, use **Stop all** or **Disconnect** before reloading.
 An integration reload on its own won’t stop a running heater or pump.
 
@@ -316,7 +330,9 @@ Use `connection_lost` for unexpected drops and `disconnected` for any disconnect
 `reconnected` fires when the lost connection comes back. `connection_failed`
 fires once per run of failed attempts, so retries won’t flood your phone.
 `shutdown_failed` means Home Assistant couldn’t confirm that an output stopped.
-Check the Volcano itself. The event includes `action` and `outputs`.
+Check the Volcano itself. The event includes `action` and `outputs`. An action
+of `rollback` means a start went unconfirmed and Home Assistant couldn’t verify
+the subsequent OFF command.
 
 A session starts when heat or air comes on and ends when both are off.
 `session_ended` includes the `duration` in seconds. Losing Bluetooth doesn’t
@@ -324,7 +340,8 @@ end a session. If you connect partway through one, timing starts then.
 
 **Display entered standby** (`idle_mode_triggered`) waits for the Volcano to
 confirm the standby brightness. **Auto Standby countdown started** fires as
-soon as the timer starts. If the delay is zero, there’s no countdown.
+soon as the timer starts and again when a restart changes the `standby_at`
+deadline.
 Use **Heater and air pump both turned off** if you want to know when the
 Volcano stops running, even with Auto Standby disabled.
 
@@ -371,7 +388,8 @@ Choose **Add condition → Device** and pick the Volcano. You can check the
 Bluetooth connection, heat, air, temperature unit, vibration and Auto Standby
 setting. You can also check whether the Volcano is at or above target,
 active, idle or in standby. Idle means both outputs are off and the display
-hasn’t entered standby. An unknown output won’t pass an “off” check.
+hasn’t entered standby. An unknown output won’t pass an “off” check. This
+includes the time between sending a start command and confirming it.
 
 This sends a notification once the temperature settles, provided the air
 pump is off.
@@ -407,14 +425,14 @@ the relevant entities, including any scripts or automations you ask to stop.
 | Action | Options |
 | --- | --- |
 | `connect` | Waits up to 180 seconds for the first readings. Set `timeout` to 1–900 seconds or `wait_until_connected: false` to continue immediately. |
-| `disconnect` | Turn off heat and air, then disconnect. |
+| `disconnect` | Turn off heat and air, dim if Auto Standby is on, then disconnect. |
 | `heat_on` / `heat_off` | Switch the heater on or off. |
 | `pump_on` / `pump_off` | Switch the pump on or off. |
 | `set_temperature` | `temperature` from 40 to 230 °C, rounded to a whole degree. `wait_until_reached` defaults to `true`. |
 | `set_led_brightness` | `brightness` from 0 to 100%. |
-| `wake_display` | Restore active brightness. Restart the countdown if idle. With zero delay, stay awake until the next activity. |
+| `wake_display` | Restore active brightness and restart the countdown if idle. |
 | `enter_standby` | Dim the display now. Heat and air must both be off. |
-| `restart_standby_countdown` | Wake the idle display and start a full countdown. Requires a delay above zero. |
+| `restart_standby_countdown` | Wake the idle display and start a full countdown. |
 | `wait_until_connected` | Wait up to 180 seconds for a connection and initial readings. Doesn’t start a connection. |
 | `wait_for_temperature` | Wait up to 300 seconds for a fresh reading at or above the current target. Fails if the target changes. |
 | `wait_until_outputs_off` | Wait up to 300 seconds for both heat and air to be off. Leaves both controls alone. |
@@ -505,6 +523,9 @@ Don’t leave the Volcano running unattended.
   status sensor are enabled on the device page. Home Assistant only lets
   you start the heater or pump if it can also send the matching Off command.
   Reconnect to refresh the Bluetooth controls.
+- **Can’t load the controls?** Use **Turn off heat and air** to stop both
+  without cancelling scripts or automations. Tap Power to retry loading
+  the controls. If Home Assistant can’t confirm the stop, check the Volcano.
 - **Unexpected unit?** If the Volcano doesn’t report its display unit, the
   card uses °C. If you switch units and the Volcano doesn’t confirm the
   change, temperature controls wait for a fresh unit reading.
@@ -592,8 +613,8 @@ Bluetooth address and redacts the serial number.
 - You can now call `volcano_integration.stop_all` from scripts and automations.
   It stops the runs you select and turns off heat and air. Bluetooth stays
   connected and automations stay enabled.
-- Once Home Assistant accepts **Stop all**, closing the dashboard or reloading
-  the integration won’t interrupt it.
+- Once Home Assistant accepts **Stop all**, **Heat off** or **Pump off**, it
+  finishes the shutdown even if you cancel the script that requested it.
 - Home Assistant checks that it can turn the heater or pump off before starting
   it. If a start times out, it tries to turn that output off again.
 - Fixed a bug that could send a temperature in the wrong unit when switching

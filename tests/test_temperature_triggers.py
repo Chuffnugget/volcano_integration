@@ -156,6 +156,30 @@ async def test_first_sample_after_connect_and_attach(watch, integration, periphe
         stop_after()
 
 
+@pytest.mark.parametrize(
+    ("target", "age", "expected"),
+    [(169, 0, [168]), (169, 6, []), (171, 0, [])],
+)
+async def test_first_drop_after_target_change(
+    watch, sample, integration, peripheral, freezer, target, age, expected
+):
+    calls, remove = await watch(BELOW, gap=1)
+    try:
+        await sample(170)
+        # Keep the background poll from supplying a second baseline.
+        async with integration._io_lock:
+            freezer.tick(age)
+            peripheral.values[UUID_HEATER_SETPOINT] = (target * 10).to_bytes(2, "little")
+            await integration._read_setpoint()
+            assert not calls
+            await sample(168)
+        await drain()
+        await sample(167)
+        assert [event["temperature"] for event in calls] == expected
+    finally:
+        remove()
+
+
 async def test_recheck_target_and_cancel_pending_crossing(watch, sample, integration, peripheral):
     calls, remove = await watch(BELOW)
     await sample(170)
@@ -168,6 +192,48 @@ async def test_recheck_target_and_cancel_pending_crossing(watch, sample, integra
         remove()
     await drain()
     assert not calls
+
+
+@pytest.mark.parametrize(
+    ("kind", "before", "crossing"), [(BELOW, 170, 165), ("target_temperature_reached", 169, 170)]
+)
+@pytest.mark.parametrize("retry", ["same", "unknown", "retarget", "expired", "missing_sample"])
+async def test_interrupted_crossing_needs_a_fresh_sample_and_the_same_target(
+    watch, sample, integration, peripheral, freezer, monkeypatch, kind, before, crossing, retry
+):
+    calls, remove = await watch(kind)
+    try:
+        await sample(before)
+        with monkeypatch.context() as patch:
+            if retry == "unknown":
+                # A malformed setpoint clears the reading until the next good read.
+                patch.setitem(peripheral.values, UUID_HEATER_SETPOINT, b"")
+            else:
+
+                async def timeout():
+                    raise TimeoutError
+
+                patch.setattr(integration, "_read_setpoint", timeout)
+            await sample(crossing)
+            assert not calls
+
+        await integration.set_led_brightness(55)
+        await drain()
+        assert not calls
+        if retry == "retarget":
+            # The new target would also match the last reading.
+            target = 171 if kind == BELOW else 169
+            peripheral.values[UUID_HEATER_SETPOINT] = (target * 10).to_bytes(2, "little")
+        elif retry == "expired":
+            freezer.tick(6)
+        elif retry == "missing_sample":
+            integration._publish(current_temperature=None)
+        await sample(crossing)
+        await sample(crossing)
+        expected = [crossing] if retry in ("same", "unknown") else []
+        assert [event["temperature"] for event in calls] == expected
+    finally:
+        remove()
 
 
 async def test_stability_needs_continuous_fresh_samples(watch, sample, freezer, integration):

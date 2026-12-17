@@ -7,7 +7,7 @@ from homeassistant.core import CoreState
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.setup import async_setup_component
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import MockConfigEntry, async_capture_events
 
 from custom_components.volcano_integration.const import (
     DOMAIN,
@@ -15,8 +15,9 @@ from custom_components.volcano_integration.const import (
     UUID_PUMP_NOTIFICATIONS,
     UUID_PUMP_OFF,
 )
+from custom_components.volcano_integration.events import EVENT_TYPE
 
-from .conftest import connect_manager
+from .conftest import connect_manager, drain
 
 
 async def _start_workflow(hass, workflow, cleaning, release):
@@ -87,13 +88,78 @@ async def test_slow_cleanup_does_not_block_shutdown(
 
 
 @pytest.mark.parametrize("workflow", ["script", "automation"])
+@pytest.mark.parametrize("transition", ["disconnect", "new_session", "lost_link"])
+async def test_stop_all_stays_with_the_session_that_requested_it(
+    hass, integration, peripheral, workflow, transition
+):
+    hass.set_state(CoreState.running)
+    peripheral.values[UUID_PUMP_NOTIFICATIONS] = bytes.fromhex("2020")
+    await connect_manager(integration)
+    events = async_capture_events(hass, EVENT_TYPE)
+    cleaning, release = asyncio.Event(), asyncio.Event()
+    entity_id = await _start_workflow(hass, workflow, cleaning, release)
+    stop = asyncio.create_task(
+        hass.services.async_call(DOMAIN, "stop_all", {"entity_id": entity_id}, blocking=True)
+    )
+    try:
+        await asyncio.wait_for(cleaning.wait(), 2)
+        if transition == "lost_link":
+            peripheral.drop()
+            await drain()
+        else:
+            await integration.async_user_disconnect()
+            assert peripheral.values[UUID_PUMP_NOTIFICATIONS] == bytes(2)
+        if transition != "disconnect":
+            await connect_manager(integration)
+            await hass.services.async_call(DOMAIN, "heat_on", {}, blocking=True)
+        peripheral.write_gatt_char.reset_mock()
+    finally:
+        release.set()
+
+    # The old session can finish even while the new connection is busy.
+    async with integration._io_lock, asyncio.timeout(2):
+        if transition == "lost_link":
+            with pytest.raises(HomeAssistantError, match="reconnected"):
+                await stop
+        else:
+            await stop
+    await drain()
+    peripheral.write_gatt_char.assert_not_awaited()
+    if transition != "disconnect":
+        assert integration.state.heat_state is True
+    failed = [e for e in events if e.data["type"] == "shutdown_failed"]
+    assert len(failed) == (1 if transition == "lost_link" else 0)
+
+
+async def _pause_connection(hass, ble):
+    opening, resume = asyncio.Event(), asyncio.Event()
+    connect = ble.side_effect
+
+    async def delayed_connect(*args, **kwargs):
+        opening.set()
+        await resume.wait()
+        return await connect(*args, **kwargs)
+
+    ble.side_effect = delayed_connect
+    await hass.services.async_call(
+        DOMAIN, "connect", {"wait_until_connected": False}, blocking=True
+    )
+    await asyncio.wait_for(opening.wait(), 2)
+    return resume
+
+
+@pytest.mark.parametrize("workflow", ["script", "automation"])
+@pytest.mark.parametrize("when", ["connecting", "connected"])
 async def test_reload_during_workflow_cleanup_preserves_stop_all(
-    hass, entry, integration, peripheral, monkeypatch, workflow
+    hass, entry, integration, peripheral, monkeypatch, ble, workflow, when
 ):
     """Stop all owns the original connection before its first OFF write."""
     hass.set_state(CoreState.running)
     peripheral.values[UUID_PUMP_NOTIFICATIONS] = bytes.fromhex("2020")
-    await connect_manager(integration)
+    resume = await _pause_connection(hass, ble)
+    if when == "connected":
+        resume.set()
+        await integration.wait_until_connected(2)
     cleaning, release, unloading = asyncio.Event(), asyncio.Event(), asyncio.Event()
     shutdown = integration.async_shutdown
     reports = []
@@ -116,10 +182,14 @@ async def test_reload_during_workflow_cleanup_preserves_stop_all(
             hass.services.async_call(DOMAIN, "stop_all", {"entity_id": entity_id}, blocking=True)
         )
         await asyncio.wait_for(cleaning.wait(), 2)
+        # The link may become ready while the selected run is still cancelling.
+        resume.set()
+        await integration.wait_until_connected(2)
         peripheral.write_gatt_char.assert_not_awaited()
         reload_entry = asyncio.create_task(hass.config_entries.async_reload(entry.entry_id))
         await asyncio.wait_for(unloading.wait(), 2)
     finally:
+        resume.set()
         release.set()
 
     await asyncio.wait_for(reload_entry, 3)
@@ -131,6 +201,28 @@ async def test_reload_during_workflow_cleanup_preserves_stop_all(
     ]
     assert reports[-1] == (True, bytes(2))
     peripheral.disconnect.assert_awaited_once()
+
+
+async def test_reload_releases_stop_waiting_for_a_stalled_connection(
+    hass, entry, integration, peripheral, ble
+):
+    events = async_capture_events(hass, EVENT_TYPE)
+    resume = await _pause_connection(hass, ble)
+    stop = asyncio.create_task(hass.services.async_call(DOMAIN, "stop_all", {}, blocking=True))
+    try:
+        await drain()
+        assert integration._off_waiters == 1
+        reload_entry = asyncio.create_task(hass.config_entries.async_reload(entry.entry_id))
+        done, _ = await asyncio.wait({stop, reload_entry}, timeout=2)
+    finally:
+        resume.set()
+    assert await reload_entry
+    with pytest.raises(HomeAssistantError, match="not connected"):
+        await stop
+    assert done == {stop, reload_entry}
+    peripheral.write_gatt_char.assert_not_awaited()
+    failures = [e.data["action"] for e in events if e.data["type"] == "shutdown_failed"]
+    assert failures == ["stop_all"]
 
 
 async def test_reload_without_stop_all_leaves_outputs_alone(hass, entry, integration, peripheral):

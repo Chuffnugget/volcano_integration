@@ -158,9 +158,10 @@ test("timer edits survive updates and respect unit limits", async ({ page, enabl
   }
   assert.equal(await page.evaluate(() => demo.calls.length), 1);
   await page.evaluate(() => demo.update("shutoff", "3600", { min: 1800, max: 21600, step: 60, unit_of_measurement: "s" }));
-  await input.fill("5400"); await input.press("Enter");
+  assert.equal(await input.inputValue(), "60");
+  await input.fill("90"); await input.press("Enter");
   assert.equal(await page.evaluate(() => demo.calls.at(-1).data.value), 5400);
-  assert.equal(await page.locator("volcano-hybrid-card .shutoff-unit").textContent(), "s");
+  assert.equal(await page.locator("volcano-hybrid-card .shutoff-unit").textContent(), "min");
 });
 
 test("vibration waits for confirmation and reports errors", async ({ page, button, enableExtras }) => {
@@ -177,6 +178,69 @@ test("vibration waits for confirmation and reports errors", async ({ page, butto
   await toggle.click();
   assert.equal(await toggle.getAttribute("aria-checked"), "true");
   assert.match(await page.locator("volcano-hybrid-card .status").textContent(), /Permission denied/);
+});
+
+for (const [role, control, service, confirmed, latest] of [
+  ["brightness", "brightness-increase", "set_value", "81", "92"],
+  ["standby_delay", "standby_delay-decrease", "set_value", "299", "220"],
+  ["vibration", "vibration-toggle", "turn_on", "on", "off"],
+]) {
+  test(`${role} keeps the latest edit after early confirmation`, async ({ page, button, enableExtras }) => {
+    await enableExtras({ show_auto_standby: true });
+    await page.clock.install();
+    await page.evaluate(service => { demo.pauseServices = [service]; demo.confirm = false; }, service);
+    await button(control).click();
+    await page.evaluate(([role, confirmed, latest]) => {
+      demo.update(role, confirmed);
+      demo.update(role, latest);
+    }, [role, confirmed, latest]);
+    assert.equal(await button(control).isDisabled(), true);
+    await page.evaluate(service => demo.resumeServices[service](), service);
+    assert.equal(await button(control).isEnabled(), true);
+    if (role === "vibration") assert.equal(await button(control).getAttribute("aria-checked"), "false");
+    else assert.equal(await page.locator(`volcano-hybrid-card #${role}`).inputValue(), latest);
+    await page.clock.runFor(5100);
+    assert.equal(await page.locator("volcano-hybrid-card .status").textContent(), "");
+    assert.equal(await page.evaluate(() => demo.calls.length), 1);
+  });
+}
+
+test("early confirmation in native minutes releases a queued edit after the timer reply", async ({
+  page, button, enableExtras,
+}) => {
+  await enableExtras();
+  await page.evaluate(() => {
+    demo.update("shutoff", "2", { unit_of_measurement: "h", native_value: 120, native_min_value: 30,
+      native_max_value: 360, native_step: 1, native_unit_of_measurement: "min" });
+    demo.pauseServices = ["set_value"];
+    demo.confirm = false;
+  });
+  const timer = page.locator("volcano-hybrid-card #shutoff");
+  await timer.fill("123");
+  await button("vibration-toggle").click();
+  await page.evaluate(() => {
+    demo.update("shutoff", "2", { native_value: 123 });
+    demo.update("shutoff", "2", { native_value: 130 });
+  });
+  assert.equal(await page.evaluate(() => demo.calls.length), 1);
+  await page.evaluate(() => demo.resumeServices.set_value());
+  assert.deepEqual(await page.evaluate(() => demo.calls.map(call => call.service)), ["set_value", "turn_on"]);
+  assert.equal(await timer.inputValue(), "130");
+  await page.evaluate(() => demo.update("vibration", "on"));
+  assert.equal(await page.locator("volcano-hybrid-card .status").textContent(), "");
+});
+
+test("early confirmation cannot hide a rejected brightness write", async ({ page, button, enableExtras }) => {
+  await enableExtras();
+  await page.evaluate(() => {
+    demo.hass.callService = async () => {
+      demo.update("brightness", "81");
+      throw new Error("Brightness rejected");
+    };
+  });
+  await button("brightness-increase").click();
+  assert.match(await page.locator("volcano-hybrid-card .status").textContent(), /Brightness rejected/);
+  assert.equal(await button("brightness-increase").isEnabled(), true);
 });
 
 test("missing settings leave the main controls usable", async ({ page, button, enableExtras }) => {
@@ -342,7 +406,7 @@ for (const unit of ["C", "F"]) {
   });
 }
 
-for (const [unit, factor] of [["h", 1 / 60], ["d", 1 / 1440], ["µs", 60000000]]) {
+for (const [unit, factor] of [["h", 1 / 60], ["d", 1 / 1440], ["ms", 60000], ["µs", 60000000]]) {
   test(`narrow timers in ${unit} preserve whole minutes`, async ({ page, enableExtras }) => {
     await enableExtras();
     await page.setViewportSize({ width: 320, height: 850 });
@@ -353,15 +417,15 @@ for (const [unit, factor] of [["h", 1 / 60], ["d", 1 / 1440], ["µs", 60000000]]
     }, unit);
     const input = page.locator("volcano-hybrid-card #shutoff");
     assert.equal(await input.evaluate(el => el.validity.valid && el.scrollWidth <= el.clientWidth + 1), true);
-    assert.match(await page.locator("volcano-hybrid-card .shutoff-note").textContent(), /121 min/);
-    const next = String(Number((122 * factor).toFixed(5)));
-    await input.fill(next);
+    assert.equal(await input.inputValue(), "121");
+    assert.equal(await page.locator(".shutoff-unit").textContent(), "min");
+    await input.fill("122");
     await input.press("Enter");
     assert.equal(await page.evaluate(() => demo.calls.length), 1);
     assert.ok(Math.abs(await page.evaluate(() => demo.calls[0].data.value) - 122 * factor) < 1e-10);
     assert.match(await page.locator("volcano-hybrid-card .status").textContent(), /Waiting/);
     await page.evaluate(() => demo.update("shutoff", "2", { native_value: 122 }));
-    assert.equal(await input.inputValue(), next);
+    assert.equal(await input.inputValue(), "122");
     assert.equal(await page.locator("volcano-hybrid-card .status").textContent(), "");
     await input.press("ArrowUp");
     assert.ok(Math.abs(await page.evaluate(() => demo.calls[1].data.value) - 123 * factor) < 1e-10);
@@ -376,14 +440,16 @@ test("hour-based shutoff confirmation rejects a value one minute short", async (
     demo.confirm = false;
   });
   const input = page.locator("volcano-hybrid-card #shutoff");
-  assert.equal(await input.getAttribute("min"), "0.5");
-  assert.equal(Number(await input.getAttribute("step")), 1 / 60);
-  await input.fill("2.05"); await input.press("Enter");
+  assert.equal(await input.getAttribute("min"), "30");
+  assert.equal(await input.getAttribute("max"), "360");
+  assert.equal(await input.getAttribute("step"), "1");
+  await input.fill("123"); await input.press("Enter");
+  assert.equal(await page.evaluate(() => demo.calls[0].data.value), 2.05);
   await page.evaluate(() => demo.update("shutoff", "2", { native_value: 122 }));
   assert.match(await page.locator("volcano-hybrid-card .status").textContent(), /Waiting for auto shutoff status/);
   await page.evaluate(() => demo.update("shutoff", "2", { native_value: 123 }));
   assert.equal(await page.locator("volcano-hybrid-card .status").textContent(), "");
-  assert.equal(await input.inputValue(), "2.05");
+  assert.equal(await input.inputValue(), "123");
 });
 
 for (const symbol of ["μs", "µs"]) {
@@ -397,17 +463,17 @@ for (const symbol of ["μs", "µs"]) {
       demo.confirm = false;
     }, symbol);
     const input = page.locator("volcano-hybrid-card #shutoff");
-    assert.equal(await input.getAttribute("step"), "60000000");
-    await input.fill("7215000000"); await input.press("Enter");
+    assert.equal(await input.getAttribute("step"), "1");
+    await input.fill("120.25"); await input.press("Enter");
     assert.equal(await page.evaluate(() => demo.calls.length), 0);
-    assert.match(await page.locator("volcano-hybrid-card .status").textContent(), /steps of 60000000/);
-    await input.fill("7380000000"); await input.press("Enter");
+    assert.match(await page.locator("volcano-hybrid-card .status").textContent(), /30 to 360 min, in steps of 1/);
+    await input.fill("123"); await input.press("Enter");
     assert.deepEqual(await page.evaluate(() => demo.calls), [{ domain: "number", service: "set_value",
       data: { entity_id: "number.renamed_shutoff", value: 7380000000 } }]);
     await page.evaluate(() => demo.update("shutoff", "7320000000", { native_value: 122 }));
     assert.match(await page.locator("volcano-hybrid-card .status").textContent(), /Waiting for auto shutoff status/);
     await page.evaluate(() => demo.update("shutoff", "7380000000", { native_value: 123 }));
     assert.equal(await page.locator("volcano-hybrid-card .status").textContent(), "");
-    assert.equal(await input.inputValue(), "7380000000");
+    assert.equal(await input.inputValue(), "123");
   });
 }

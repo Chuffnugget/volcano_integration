@@ -93,9 +93,20 @@ def test_action_checks_range_before_rounding(action, field, minimum, maximum):
     schema = SERVICE_SCHEMAS[action]
     for value in (minimum, maximum, minimum + 0.7, maximum - 0.5):
         assert schema({field: str(value)})[field] == round(value)
-    for value in (minimum - 0.1, maximum + 0.1, 10**400, float("nan"), float("inf"), float("-inf")):
+    invalid = (True, False, 10**400, float("nan"), float("inf"), float("-inf"))
+    for value in (minimum - 0.1, maximum + 0.1, *invalid):
         with pytest.raises(vol.Invalid):
             schema({field: value})
+
+
+@pytest.mark.parametrize("value", [True, False])
+async def test_boolean_brightness_does_not_change_the_display(hass, integration, peripheral, value):
+    await connect_manager(integration)
+    with pytest.raises(vol.Invalid):
+        await hass.services.async_call(
+            DOMAIN, "set_led_brightness", {"brightness": value}, blocking=True
+        )
+    peripheral.write_gatt_char.assert_not_awaited()
 
 
 async def test_connect_action_waits_for_initial_reads_and_honors_timeout(

@@ -2,6 +2,62 @@ const assert = require("node:assert/strict");
 const { createServer } = require("node:http");
 const { test, cardResets } = require("./helpers.cjs");
 
+for (const fault of ["registry failure", "disabled Bluetooth Status", "unavailable Bluetooth Status"]) {
+  test(`the default card can turn off both outputs with ${fault}`, async ({ page, button }) => {
+    const stop = button("stop-outputs");
+    assert.equal(await stop.isVisible(), false);
+    await page.evaluate(fault => {
+      demo.update("heat", "ON");
+      demo.update("air", "ON");
+      if (fault === "registry failure") demo.registryFailure = true;
+      else if (fault === "disabled Bluetooth Status") {
+        demo.registry.find(entry => entry.entity_id === demo.ids.connection).disabled_by = "user";
+      } else demo.update("connection", "unavailable");
+      demo.registryChanged();
+    }, fault);
+    await page.waitForFunction(() => !demo.card._loading);
+    assert.equal(await stop.isVisible(), true);
+    assert.equal(await button("heat").isDisabled(), true);
+    await stop.click();
+    assert.deepEqual(await page.evaluate(() => demo.calls), [
+      { domain: "volcano_integration", service: "stop_all", data: { device_id: "volcano-one" } },
+    ]);
+    if (fault === "registry failure") {
+      await page.evaluate(() => { demo.registryFailure = false; });
+      await button("power").click();
+    }
+    assert.equal(await stop.isVisible(), false);
+  });
+}
+
+test("an expanded Stop all with no scripts already provides device-only shutdown", async ({
+  page, button, enableExtras,
+}) => {
+  await enableExtras();
+  await page.evaluate(() => { demo.registryFailure = true; demo.registryChanged(); });
+  await page.waitForFunction(() => demo.card._registryError);
+  assert.equal(await button("stop-outputs").isVisible(), false);
+  await button("stop-all").click();
+  assert.deepEqual(await page.evaluate(() => demo.calls.map(call => call.service)), ["stop_all"]);
+});
+
+test("a failed initial lookup offers a device-only stop even with scripts configured", async ({ page, button }) => {
+  await page.evaluate(() => {
+    demo.registryFailure = true;
+    demo.failure = "Could not confirm OFF";
+    demo.card.setConfig({ device: "volcano-one", show_stop_all: true, collapse_extras: true,
+      stop_all_entities: ["script.bag"] });
+  });
+  await page.waitForFunction(() => demo.card._registryError);
+  assert.equal(await button("stop-all").isVisible(), false);
+  await button("stop-outputs").click();
+  assert.deepEqual(await page.evaluate(() => demo.calls), [
+    { domain: "volcano_integration", service: "stop_all", data: { device_id: "volcano-one" } },
+  ]);
+  assert.match(await page.locator("volcano-hybrid-card .status").textContent(), /Could not confirm OFF/);
+  assert.equal(await button("stop-outputs").isEnabled(), true);
+});
+
 for (const [role, other, service] of [["heat", "air", "heat_on"], ["air", "heat", "pump_on"]]) {
   test(`releasing a held ${role} button after Stop all cannot start it`, async ({
     page, button, holdButton, enableExtras,
@@ -197,6 +253,8 @@ for (const change of ["disable", "remove", "rename"]) {
       if (change === "disable") demo.registry[index].disabled_by = "user";
       if (change === "remove") demo.registry.splice(index, 1);
       if (change === "rename") {
+        // Confirmation from the old sensor must not override the replacement.
+        demo.update("heat", "OFF");
         demo.registry[index].entity_id = "sensor.moved_heat";
         demo.hass.states["sensor.moved_heat"] = { state: "ON", attributes: {} };
       }
@@ -253,6 +311,84 @@ test("Stop all waits for heat/air status and reports missing confirmation", asyn
   assert.match(await page.locator("volcano-hybrid-card .status").textContent(), /No status confirmation/);
 });
 
+for (const [key, service, restart, refresh] of [
+  ["stop-all", "stop_all", "heat", "none"],
+  ["stop-all", "stop_all", "air", "registry"],
+  ["stop-all", "stop_all", "heat", "reconnect"],
+  ["heat", "heat_off", "heat", "none"],
+  ["air", "pump_off", "air", "reconnect"],
+]) {
+  test(`${restart} restarts before ${service} replies (refresh: ${refresh})`, async ({ page, button, enableExtras }) => {
+    await enableExtras();
+    await page.clock.install();
+    await page.evaluate(([key, service, restart]) => {
+      demo.update(key === "stop-all" ? "heat" : restart, "ON");
+      if (key === "stop-all" && restart === "heat") demo.update("air", "ON");
+      demo.pauseServices = [service];
+      demo.confirm = false;
+    }, [key, service, restart]);
+    await button(key).click();
+    await page.evaluate(async ([restart, refresh]) => {
+      // A refresh can hide the whole transition while the sensor IDs stay the same.
+      if (refresh !== "none") {
+        demo.hass.callWS = () => new Promise(resolve => { demo.finishLookup = () => resolve(demo.registry); });
+        if (refresh === "reconnect") {
+          demo.hass.connection = { ...demo.hass.connection };
+          demo.card.hass = demo.hass;
+        } else demo.registryChanged();
+        await Promise.resolve();
+      }
+      demo.update("heat", "OFF");
+      demo.update("air", "OFF");
+      demo.update(restart, "ON");
+      demo.finishLookup?.();
+    }, [restart, refresh]);
+    assert.equal(await button(key).isDisabled(), true);
+    await page.evaluate(service => demo.resumeServices[service](), service);
+    assert.equal(await button(restart).getAttribute("aria-pressed"), "true");
+    for (const role of ["heat", "air", "power", "stop-all"]) assert.equal(await button(role).isEnabled(), true);
+    await page.evaluate(() => { demo.pauseServices = []; demo.confirm = true; });
+    await button(restart).click();
+    assert.deepEqual(await page.evaluate(() => demo.calls.map(c => c.service)),
+      [service, restart === "heat" ? "heat_off" : "pump_off"]);
+    await page.clock.runFor(5100);
+    assert.equal(await page.locator("volcano-hybrid-card .status").textContent(), "");
+  });
+}
+
+test("a pre-existing OFF does not confirm a new Stop all", async ({ page, button, enableExtras }) => {
+  await enableExtras();
+  await page.clock.install();
+  await page.evaluate(() => { demo.pauseServices = ["stop_all"]; demo.confirm = false; });
+  await button("stop-all").click();
+  await page.evaluate(() => {
+    demo.update("heat", "ON");
+    demo.update("heat", "unknown");
+    demo.update("heat", "ON");
+    demo.resumeServices.stop_all();
+  });
+  await page.clock.runFor(5100);
+  assert.match(await page.locator("volcano-hybrid-card .status").textContent(), /No status confirmation/);
+});
+
+test("a failed stop after an OFF notification still reports the error", async ({ page, button, enableExtras }) => {
+  await enableExtras();
+  await page.evaluate(() => {
+    demo.update("heat", "ON");
+    demo.hass.callService = () => new Promise((_, reject) => {
+      demo.failStop = () => reject(new Error("Script cleanup failed"));
+    });
+  });
+  await button("stop-all").click();
+  await page.evaluate(() => {
+    demo.update("heat", "OFF");
+    demo.update("heat", "ON");
+    demo.failStop();
+  });
+  assert.match(await page.locator("volcano-hybrid-card .status").textContent(), /Script cleanup failed/);
+  assert.equal(await button("heat").isEnabled(), true);
+});
+
 test("Stop all supersedes a pending heat request and ignores its late failure", async ({
   page, button, enableExtras,
 }) => {
@@ -294,6 +430,128 @@ for (const failure of [false, true]) {
     assert.match(await status.textContent(), expected);
     await page.clock.runFor(5100);
     assert.match(await status.textContent(), expected);
+  });
+}
+
+test("a missing heat OFF report still times out on the same connection", async ({ page, button }) => {
+  await page.clock.install();
+  await page.evaluate(() => { demo.update("heat", "ON"); demo.confirm = false; });
+  await button("heat").click();
+  await page.evaluate(() => { demo.update("heat", "unknown"); demo.update("heat", "ON"); });
+  assert.equal(await button("heat").isDisabled(), true);
+  await page.clock.runFor(5100);
+  assert.match(await page.locator("volcano-hybrid-card .status").textContent(), /No status confirmation for heat/);
+  assert.equal(await button("heat").isEnabled(), true);
+});
+
+for (const [role, command] of [["heat", "heat_off"], ["air", "pump_off"]]) {
+  test(`a new Bluetooth session can stop ${role} while the previous OFF is pending`, async ({ page, button }) => {
+    await page.clock.install();
+    await page.evaluate(([role, command]) => {
+      demo.update(role, "ON");
+      demo.pauseServices = [command];
+      demo.confirm = false;
+    }, [role, command]);
+    await button(role).click();
+    await page.evaluate(([role, command]) => {
+      demo.oldReply = demo.resumeServices[command];
+      demo.update("connection", "DISCONNECTED");
+      demo.update(role, "unavailable");
+      demo.update("connection", "CONNECTED");
+      demo.update(role, "ON");
+    }, [role, command]);
+    assert.equal(await button(role).isEnabled(), true);
+    await button(role).click();
+    await page.evaluate(() => demo.oldReply());
+    // A timer from the first request must not release the second request.
+    await page.clock.runFor(5100);
+    assert.equal(await button(role).isDisabled(), true);
+    await page.evaluate(command => { demo.confirm = true; demo.resumeServices[command](); }, command);
+    assert.deepEqual(await page.evaluate(() => demo.calls.map(c => c.service)), [command, command]);
+    assert.equal(await button(role).getAttribute("aria-pressed"), "false");
+    assert.equal(await button(role).isEnabled(), true);
+    assert.equal(await page.locator("volcano-hybrid-card .status").textContent(), "");
+  });
+
+  test(`a late Stop all reply cannot block a reconnected output: ${role}`, async ({
+    page, button, enableExtras,
+  }) => {
+    await enableExtras({ stop_all_entities: ["script.bag"] });
+    await page.clock.install();
+    await page.evaluate(() => {
+      demo.update("heat", "ON");
+      demo.pauseServices = ["stop_all"];
+      demo.confirm = false;
+    });
+    await button("stop-all").click();
+    // Another controller disconnects and starts a new session during script cleanup.
+    await page.evaluate(role => {
+      demo.update("heat", "OFF");
+      demo.update("connection", "DISCONNECTED");
+      demo.update("connection", "CONNECTED");
+      demo.update(role, "ON");
+    }, role);
+    for (const key of [role, "power", "stop-all"]) assert.equal(await button(key).isEnabled(), true);
+    await page.evaluate(() => { demo.resumeServices.stop_all(); });
+    await button(role).click({ timeout: 1500 });
+    await page.evaluate(role => demo.update(role, "OFF"), role);
+    await page.clock.runFor(5100);
+    assert.deepEqual(await page.evaluate(() => demo.calls.map(c => c.service)), ["stop_all", command]);
+    assert.equal(await page.locator("volcano-hybrid-card .status").textContent(), "");
+  });
+}
+
+test("a stop during connection still blocks its first session, but not a reconnected Volcano", async ({
+  page, button, enableExtras,
+}) => {
+  await enableExtras({ stop_all_entities: ["script.bag"] });
+  await page.evaluate(() => {
+    demo.update("connection", "CONNECTING");
+    demo.pauseServices = ["stop_all"];
+    demo.confirm = false;
+  });
+  await button("stop-all").click();
+  await page.evaluate(() => {
+    demo.update("connection", "CONNECTED");
+    demo.update("heat", "ON");
+  });
+  assert.equal(await button("heat").isDisabled(), true);
+  await page.evaluate(() => {
+    demo.update("connection", "DISCONNECTED");
+    demo.update("connection", "CONNECTED");
+    demo.resumeServices.stop_all();
+  });
+  assert.equal(await button("heat").isEnabled(), true);
+});
+
+for (const stage of ["reply", "confirmation"]) {
+  test(`old Stop all ${stage} cannot clear a newer stop on the reconnected Volcano`, async ({
+    page, button, enableExtras,
+  }) => {
+    await enableExtras();
+    await page.clock.install();
+    await page.evaluate(stage => {
+      demo.update("heat", "ON");
+      demo.confirm = false;
+      if (stage === "reply") demo.pauseServices = ["stop_all"];
+    }, stage);
+    await button("stop-all").click();
+    await page.evaluate(() => {
+      demo.finishOldStop = demo.resumeServices.stop_all;
+      demo.update("connection", "CONNECTING");
+      demo.update("connection", "CONNECTED");
+      demo.pauseServices = ["stop_all"];
+    });
+    assert.equal(await button("stop-all").isEnabled(), true);
+    await button("stop-all").click();
+    await page.evaluate(() => demo.finishOldStop?.());
+    await page.clock.runFor(5100);
+    const status = page.locator("volcano-hybrid-card .status");
+    assert.equal(await status.textContent(), "Stopping…");
+    assert.equal(await button("stop-all").isDisabled(), true);
+    await page.evaluate(() => { demo.confirm = true; demo.resumeServices.stop_all(); });
+    assert.equal(await status.textContent(), "");
+    assert.equal(await button("stop-all").isEnabled(), true);
   });
 }
 
@@ -348,6 +606,35 @@ test("Stop all can dispatch selected workflows while Bluetooth is offline", asyn
   assert.match(await page.locator("volcano-hybrid-card .status").textContent(), /Not connected/);
   assert.deepEqual(await page.evaluate(() => demo.calls), [{ domain: "volcano_integration", service: "stop_all",
     data: { device_id: "volcano-one", entity_id: ["script.bag"] } }]);
+});
+
+test("a pending stop belongs only to its own Volcano", async ({ page, button, enableExtras, switchToSecondDevice }) => {
+  await enableExtras();
+  await page.evaluate(() => {
+    demo.update("heat", "ON");
+    demo.update("air", "ON");
+    demo.hass.callService = async (domain, service, data) => {
+      demo.calls.push({ domain, service, data });
+      await new Promise((resolve, reject) => {
+        demo.resumeServices[data.device_id] = () => reject(new Error(data.device_id));
+      });
+    };
+  });
+  await button("stop-all").click();
+  await switchToSecondDevice();
+  const status = page.locator("volcano-hybrid-card .status");
+  assert.doesNotMatch(await status.textContent(), /Stopping/);
+  for (const role of ["heat", "air", "power", "stop-all"]) assert.equal(await button(role).isEnabled(), true);
+  await button("stop-all").click();
+  assert.deepEqual(await page.evaluate(() => demo.calls.map(call => call.data.device_id)), ["volcano-one", "volcano-two"]);
+  await enableExtras();
+  assert.equal(await button("stop-all").isDisabled(), true);
+  await switchToSecondDevice();
+  await page.evaluate(() => demo.resumeServices["volcano-one"]());
+  assert.match(await status.textContent(), /Stopping/);
+  assert.equal(await button("stop-all").isDisabled(), true);
+  await page.evaluate(() => demo.resumeServices["volcano-two"]());
+  assert.match(await status.textContent(), /volcano-two/);
 });
 
 test("Stop all finishes on the original device after a card change", async ({ page, button, enableExtras }) => {

@@ -1,5 +1,7 @@
 """Exercise the Volcano conditions through HA's picker, validation and script engine."""
 
+import asyncio
+
 import pytest
 import voluptuous as vol
 from homeassistant.components.device_automation import (
@@ -9,19 +11,22 @@ from homeassistant.components.device_automation import (
 )
 from homeassistant.helpers import condition
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.translation import async_get_translations
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.volcano_integration import device_condition
 from custom_components.volcano_integration.const import (
     DOMAIN,
+    HEATER_ENABLED_MASK,
     PUMP_ENABLED_MASK,
     REGISTER2_UUID,
     UUID_PUMP_NOTIFICATIONS,
     UUID_TEMP,
 )
 
-from .conftest import connect_manager, drain
+from .conftest import connect_manager
+from .test_standby import expire_countdown
 
 
 @pytest.fixture
@@ -108,7 +113,47 @@ async def test_conditions_follow_panel_updates_and_unavailable_readings(
     }
 
 
-async def test_idle_and_standby_are_distinct(matching, integration, peripheral):
+@pytest.mark.parametrize(
+    ("output", "mask", "condition", "other"),
+    [
+        ("heat", HEATER_ENABLED_MASK, "is_not_heating", "is_not_pumping_air"),
+        ("pump", PUMP_ENABLED_MASK, "is_not_pumping_air", "is_not_heating"),
+    ],
+)
+async def test_pending_start_invalidates_only_its_own_off_report(
+    hass, matching, integration, peripheral, output, mask, condition, other
+):
+    peripheral.notify_only(UUID_PUMP_NOTIFICATIONS)
+    peripheral.values[UUID_PUMP_NOTIFICATIONS] = bytes(2)
+    await connect_manager(integration)
+    notify = peripheral.notification_callback
+    notify(None, bytes(2))
+    sensor = er.async_get(hass).async_get_entity_id(
+        "sensor", DOMAIN, f"volcano_{output}_status_{integration.bt_address}"
+    )
+    assert hass.states.get(sensor).state == "OFF" and condition in matching()
+    sent = asyncio.Event()
+
+    async def write(characteristic, data, **kwargs):
+        await peripheral.write(characteristic, data, **kwargs)
+        sent.set()
+
+    peripheral.write_gatt_char.side_effect = write
+    start = asyncio.create_task(hass.services.async_call(DOMAIN, f"{output}_on", {}, blocking=True))
+    try:
+        await asyncio.wait_for(sent.wait(), 1)
+        assert peripheral.values[UUID_PUMP_NOTIFICATIONS] == mask.to_bytes(2, "little")
+        assert condition not in matching()
+        notify(None, bytes(2))  # A delayed OFF packet can predate the command.
+        assert hass.states.get(sensor).state == "unknown"
+        assert condition not in matching() and other in matching()
+    finally:
+        notify(None, peripheral.values[UUID_PUMP_NOTIFICATIONS])
+        await asyncio.wait_for(start, 1)
+    assert hass.states.get(sensor).state == "ON"
+
+
+async def test_idle_and_standby_are_distinct(hass, matching, integration, peripheral):
     peripheral.values[UUID_PUMP_NOTIFICATIONS] = bytes(2)
     peripheral.properties[REGISTER2_UUID] = None
     await connect_manager(integration)
@@ -117,9 +162,8 @@ async def test_idle_and_standby_are_distinct(matching, integration, peripheral):
     assert not matching().intersection({"uses_celsius", "uses_fahrenheit"})
     integration.standby.configure(enabled=True)
     assert {"auto_standby_enabled", "is_idle"} <= matching()
-    integration.standby.configure(standby_delay=0)
     assert "is_in_standby" not in matching()
-    await drain()
+    await expire_countdown(hass, integration.standby)
     assert "is_in_standby" in matching()
     assert "is_idle" not in matching()
     await integration.async_user_disconnect()

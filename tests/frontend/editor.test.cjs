@@ -10,6 +10,54 @@ test("changing device configuration cannot send a command to the previous device
   assert.equal(await page.evaluate(() => demo.calls[0].data.entity_id), "number.renamed_target_2");
 });
 
+function reuseEntityId(role) {
+  const old = demo.ids[role];
+  const owner = demo.registry.find(entry => entry.entity_id === old);
+  const other = demo.registry.find(entry => entry.entity_id === old + "_2");
+  owner.entity_id = old + "_new";
+  other.entity_id = old;
+  demo.hass.states[owner.entity_id] = structuredClone(demo.hass.states[old]);
+  demo.hass.callWS = () => new Promise(resolve => { demo.finishRefresh = () => resolve(demo.registry); });
+  demo.registryChanged();
+}
+
+test("a reused entity ID cannot receive writes while the registry is refreshing", async ({
+  page, button, enableExtras,
+}) => {
+  await enableExtras({ show_auto_standby: true });
+  await page.evaluate(() => demo.update("heat", "ON"));
+  await page.evaluate(reuseEntityId, "target");
+  await page.evaluate(() => demo.update("target", "70"));
+  for (const name of ["increase", "brightness-increase", "vibration-toggle", "standby-toggle", "air"]) {
+    assert.equal(await button(name).isDisabled(), true, name);
+  }
+  for (const name of ["heat", "power", "stop-all"]) assert.equal(await button(name).isEnabled(), true, name);
+  await button("heat").click();
+  await page.evaluate(() => demo.finishRefresh());
+  await button("increase").click();
+  assert.deepEqual(await page.evaluate(() => demo.calls.map(c => c.data)), [
+    { device_id: "volcano-one" }, { entity_id: "number.renamed_target_new", value: 181 },
+  ]);
+});
+
+for (const [key, role] of [["increase", "target"], ["standby-toggle", "auto_standby"]]) {
+  test(`a queued ${role} edit cannot follow a reused ID after a timer save`, async ({
+    page, button, enableExtras,
+  }) => {
+    await enableExtras({ show_auto_standby: true });
+    await page.evaluate(() => { demo.pauseServices = ["set_value"]; });
+    await page.locator("#shutoff").fill("95");
+    await button(key).click();
+    await page.evaluate(reuseEntityId, role);
+    await page.evaluate(() => { demo.pauseServices = []; demo.resumeServices.set_value(); });
+    assert.equal(await page.evaluate(() => demo.calls.length), 1);
+    await page.evaluate(() => demo.finishRefresh());
+    await page.waitForFunction(() => !demo.card._loading);
+    assert.deepEqual(await page.evaluate(() => demo.calls.map(c => c.data.entity_id)), ["number.renamed_shutoff"]);
+    assert.equal(await button(key).isEnabled(), true);
+  });
+}
+
 test("the registry can retry without loading a second copy of the card", async ({ page, button }) => {
   await page.evaluate(async () => {
     demo.registryFailure = true;
@@ -216,7 +264,7 @@ test("the editor explains device units and hidden scripts", async ({ page }) => 
       selector: form.computeLabel({ name: "stop_all_entities" }),
     };
   });
-  assert.match(hints.unit, /device page.*Configuration.*Temperature unit/);
+  assert.match(hints.unit, /device page.*Configuration → Device temperature unit/);
   assert.match(hints.range, /170–230 °C.*338–446 °F/);
   assert.match(hints.scripts, /Hiding a button won’t remove the script from Stop all/);
   assert.ok(hints.empty.includes(hints.selector));

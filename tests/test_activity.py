@@ -151,6 +151,58 @@ async def test_shutdown_failure_event(hass, integration, peripheral, captured, c
     assert "session_ended" not in kinds(captured)
 
 
+async def test_standby_last_thirty_seconds(hass, integration, peripheral, sensor, freezer):
+    peripheral.values[UUID_PUMP_NOTIFICATIONS] = bytes(2)
+    await connect_manager(integration)
+    integration.standby.configure(enabled=True, standby_delay=37)
+
+    async def advance(seconds):
+        freezer.tick(seconds)
+        async_fire_time_changed(hass)
+        await drain()
+        return float(sensor("standby_remaining").state)
+
+    # A 37 second timer needs a shorter tick to land on 30.
+    assert await advance(1) == 37
+    assert await advance(4) == 32
+    assert await advance(2) == 30
+    for remaining in range(29, -1, -1):
+        assert await advance(1) == remaining
+
+
+async def test_standby_restart_replaces_fast_ticks(hass, integration, peripheral, sensor, freezer):
+    peripheral.values[UUID_PUMP_NOTIFICATIONS] = bytes(2)
+    await connect_manager(integration)
+    integration.standby.configure(enabled=True, standby_delay=10)
+    freezer.tick(1)
+    async_fire_time_changed(hass)
+    await drain()
+    assert float(sensor("standby_remaining").state) == 9
+    integration.standby.configure(standby_delay=120)
+    freezer.tick(1)
+    async_fire_time_changed(hass)
+    await drain()
+    assert float(sensor("standby_remaining").state) == 120
+    freezer.tick(4)
+    async_fire_time_changed(hass)
+    await drain()
+    assert float(sensor("standby_remaining").state) == 115
+
+
+async def test_unload_stops_standby_ticks(hass, entry, integration, peripheral, freezer):
+    peripheral.values[UUID_PUMP_NOTIFICATIONS] = bytes(2)
+    await connect_manager(integration)
+    integration.standby.configure(enabled=True, standby_delay=10)
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    with patch(
+        "custom_components.volcano_integration.sensor.StandbyRemaining.async_write_ha_state"
+    ) as write:
+        freezer.tick(1)
+        async_fire_time_changed(hass)
+        await drain()
+        write.assert_not_called()
+
+
 @pytest.mark.parametrize("cancel", ["heat", "disable", "expire"])
 async def test_standby_remaining_and_cancellation(
     hass, integration, peripheral, captured, sensor, freezer, cancel

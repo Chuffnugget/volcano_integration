@@ -20,9 +20,15 @@ if TYPE_CHECKING:
     from .bluetooth_coordinator import VolcanoBTManager
 
 _LOGGER = logging.getLogger(__name__)
-MAX_STANDBY_DELAY = 60
+MIN_STANDBY_DELAY = 10
+MAX_STANDBY_DELAY = 300
+DEFAULT_STANDBY_DELAY = 300
 STANDBY_STATES = ["Disabled", "Active", "Idle", "Standby"]
 _OPTION = "auto_standby"
+
+
+class BrightnessCheckError(HomeAssistantError):
+    """Reading the display failed before any automatic write was attempted."""
 
 
 class AutoStandby:
@@ -35,10 +41,17 @@ class AutoStandby:
         self.enabled: bool = options.get("enabled", False)
         self._active: int | None = options.get("active_brightness")
         self.standby_brightness: int = options.get("standby_brightness", 10)
-        self.standby_delay: int = options.get("standby_delay", 5)
+        self.dim_level: int | None = None
+        # Older entries stored whole minutes, including 0 for immediate dimming.
+        delay = options.get("standby_delay_seconds", DEFAULT_STANDBY_DELAY)
+        if "standby_delay" in options and "standby_delay_seconds" not in options:
+            delay = options["standby_delay"] * 60
+        self.standby_delay = max(MIN_STANDBY_DELAY, min(delay, MAX_STANDBY_DELAY))
         self._restore_from: int | None = options.get("restore_from")
         self._prior_dim: int | None = options.get("prior_dim")
-        self._uncertain_level: int | None = None
+        self._last_panel: int | None = options.get("last_panel", self._restore_from)
+        self._unconfirmed_write: tuple[int, int | None] | None = None
+        self._resume_on_read = False
         self._mode: str | None = None if self.enabled else "Disabled"
         self.error: str | None = None
         self.standby_at: datetime | None = None
@@ -46,6 +59,8 @@ class AutoStandby:
         self._writer: asyncio.Task[None] | None = None
         self.pending: int | None = None
         self._display_revision = 0
+        if "standby_delay" in options:
+            self._save()
 
     @property
     def status(self) -> str | None:
@@ -64,12 +79,14 @@ class AutoStandby:
             "enabled": self.enabled,
             "active_brightness": self._active,
             "standby_brightness": self.standby_brightness,
-            "standby_delay": self.standby_delay,
+            "standby_delay_seconds": self.standby_delay,
         }
         if self._restore_from is not None:
             settings["restore_from"] = self._restore_from
         if self._prior_dim is not None:
             settings["prior_dim"] = self._prior_dim
+        if self._last_panel is not None or self._restore_from is not None:
+            settings["last_panel"] = self._last_panel
         if self._entry and self._entry.options.get(_OPTION) != settings:
             self.manager.hass.config_entries.async_update_entry(
                 self._entry, options={**self._entry.options, _OPTION: settings}
@@ -97,6 +114,8 @@ class AutoStandby:
         previous_delay = self.standby_delay
         if active_brightness is not None:
             self._active = active_brightness
+            # An explicit preset chosen offline takes priority at the next connection.
+            self._last_panel = None
         if standby_brightness is not None:
             self.standby_brightness = standby_brightness
         if standby_delay is not None:
@@ -107,17 +126,22 @@ class AutoStandby:
             self._active = self.active_brightness
         self._save()
         if was_enabled and not self.enabled:
-            dimming = self._mode == "Standby" and self.pending is not None
+            was_dimmed = self._mode == "Standby"
             self.reset()
             if (
                 self.manager.connected
                 and self.manager.supports_standby
-                and (dimming or self._restore_from is not None)
+                and (was_dimmed or self._restore_from is not None)
             ):
                 self._request(self._active)
         elif self.enabled:
-            if self._mode in ("Idle", "Standby") and self.standby_delay == previous_delay:
-                self._request(self.standby_brightness if self._mode == "Standby" else self._active)
+            if self._mode == "Standby":
+                # A new delay applies to the next idle period. Keep the screen asleep.
+                if active_brightness is not None or standby_brightness is not None:
+                    self._dim(editing_preset=standby_brightness is not None)
+            elif self._mode == "Idle" and self.standby_delay == previous_delay:
+                if active_brightness is not None:
+                    self._request(self._active)
             else:
                 self._evaluate()
         self.manager.notify_listeners()
@@ -127,10 +151,28 @@ class AutoStandby:
         """Ignore passive readings, including the temperature changing as it cools."""
         state = self.manager.state
         if not self.manager.connected:
+            if (
+                self.enabled
+                and previous.bt_status == BT_STATUS_CONNECTED
+                and last.led_brightness is not None
+            ):
+                # A low normal level can make the final dim a no-op. Still
+                # remember the panel so a manual edit while offline survives.
+                self._last_panel = last.led_brightness
+                self._save()
             self.reset()
-            self._uncertain_level = None
+            self._unconfirmed_write = None
             return
         brightness = state.led_brightness
+        if (
+            self.enabled
+            and (previous.bt_status != BT_STATUS_CONNECTED or last.led_brightness is None)
+            and self._last_panel is not None
+            and brightness is not None
+            and brightness not in (self._last_panel, self._restore_from, self._prior_dim)
+        ):
+            self._active = brightness
+            self._save()
         if (
             self._restore_from is not None
             and brightness is not None
@@ -148,56 +190,108 @@ class AutoStandby:
                 if not self.enabled and self.manager.supports_standby and not self.error:
                     self._request(self._active)
         if not self.enabled:
+            # A write-only panel cannot report our saved dim. Try one acknowledged
+            # restore on connection, never on a failed read or a later status update.
+            if (
+                previous.bt_status != BT_STATUS_CONNECTED
+                and self._restore_from is not None
+                and self.manager.supports_standby
+                and not self.manager.can_read_brightness
+            ):
+                self._request(self._active)
             return
         if self._active is None and state.led_brightness is not None:
             self._active = state.led_brightness
             self._save()
             self._evaluate()
             return
+        target_changed = (
+            last.target_temperature is not None
+            and state.target_temperature is not None
+            and last.target_temperature != state.target_temperature
+        )
+        if target_changed:
+            self._display_revision += 1
         if (
-            previous.bt_status != BT_STATUS_CONNECTED
+            target_changed
+            or previous.bt_status != BT_STATUS_CONNECTED
             or previous.heat_state != state.heat_state
             or previous.pump_state != state.pump_state
-            or any(
-                old is not None and new is not None and old != new
-                for old, new in (
-                    (last.target_temperature, state.target_temperature),
-                    (last.temperature_unit, state.temperature_unit),
-                    (last.vibration, state.vibration),
-                    (last.auto_shut_off_setting, state.auto_shut_off_setting),
-                )
-            )
         ):
             self._evaluate()
 
-    def before_write(self, brightness: int) -> None:
+    def before_dim(self, brightness: int) -> None:
         """Remember a possible dim even if the connection drops before the reply."""
-        if self._mode == "Standby" and brightness != self._restore_from:
+        if brightness != self._restore_from:
             # Editing a dimmed screen can fail, leaving the *previous* dim in place.
             self._prior_dim = self._restore_from
             self._restore_from = brightness
             self._save()
 
-    def reconcile_brightness(self, brightness: int) -> bool:
-        """Return whether a valid poll confirmed our write rather than a manual edit."""
-        uncertain, self._uncertain_level = self._uncertain_level, None
-        if brightness != uncertain:
-            return brightness == self._restore_from
+    @property
+    def restoring_display(self) -> bool:
+        """A previous automatic dim may still be on the panel."""
+        return self.dim_level is None and (
+            self._restore_from is not None or self._unconfirmed_write is not None
+        )
+
+    def reconcile_brightness(self, brightness: int, previous: int | None) -> None:
+        """Reconcile one fresh reading with the last automatic change."""
+        requested = None
+        if self._unconfirmed_write is not None:
+            # The immediate readback is already in the cache. Compare this
+            # fresh sample with the panel level from *before* the write.
+            requested, previous = self._unconfirmed_write
+            self._unconfirmed_write = None
+            if self._restore_from == requested and brightness != requested:
+                self._remember_dim(self._prior_dim if brightness == self._prior_dim else None)
+        if brightness != requested:
+            if (
+                self.pending is not None
+                and self.dim_level is None
+                and brightness not in (previous, self._restore_from)
+            ):
+                # An offline preset clears the saved panel level. Treat a late
+                # first sample like one read during connect, before applying it.
+                if self.enabled and previous is None and self._last_panel is None:
+                    return
+                # A wake has already started the countdown. Use the fresher
+                # panel level without starting it twice or overwriting the edit.
+                self.pending = None
+                if self.enabled:
+                    self._active = brightness
+                    self._save()
+                self.manager.notify_listeners()
+            elif previous is not None and brightness not in (previous, self._restore_from):
+                self.activity(brightness=brightness)
+            elif self._resume_on_read:
+                # A failed pre-check sent no write. Finish a sleeping screen's
+                # preset edit in place, or restart the interrupted idle timer.
+                if brightness == self._restore_from and self.dim_level is not None:
+                    self._resume_on_read = False
+                    self.error = None
+                    self._mode = "Standby"
+                    self._request(self.dim_level)
+                else:
+                    self._evaluate()
+                self.manager.notify_listeners()
+            return
         if self.error and self.pending is None:
             self.error = None
             if self.enabled:
                 state = self.manager.state
                 if (
-                    brightness == self._restore_from == self.standby_brightness
+                    brightness == self.dim_level
                     and state.heat_state is False
                     and state.pump_state is False
                     and not self.manager.starting_output
                 ):
                     self._mode = "Standby"
+                    if brightness != self._active:
+                        self._remember_dim(brightness)
                 else:
                     self._evaluate()
             self.manager.notify_listeners()
-        return True
 
     @callback
     def activity(self, *, brightness: int | None = None) -> None:
@@ -207,7 +301,7 @@ class AutoStandby:
             # Disabling can queue a restore behind an in-flight dim. A manual
             # brightness change made after that request must still win.
             self.pending = None
-            self._uncertain_level = None
+            self._unconfirmed_write = None
             self._remember_dim(None)
             if not self.enabled and self.error:
                 self.error = None
@@ -231,7 +325,9 @@ class AutoStandby:
         """Forget work from this connection, retaining only the preferences."""
         self._cancel_timer()
         self._mode = None if self.enabled else "Disabled"
+        self.dim_level = None
         self.pending = None
+        self._resume_on_read = False
         self.error = None
 
     async def async_display_action(self, action: str) -> None:
@@ -245,8 +341,6 @@ class AutoStandby:
             raise HomeAssistantError("This Volcano cannot confirm brightness changes")
         if self._active is None:
             raise HomeAssistantError("Choose an active brightness first")
-        if action == "restart_standby_countdown" and not self.standby_delay:
-            raise HomeAssistantError("Set a standby delay above zero to start a countdown")
         generation = manager.connection_generation
         # A wake or preset edit can finish while an older dim is still
         # waiting for the Bluetooth lock to check heat and air.
@@ -261,12 +355,12 @@ class AutoStandby:
             self.reset()
             self._dim()
         else:
-            self._evaluate(wake=True)
-        expected = self.standby_brightness if action == "enter_standby" else self._active
+            self._evaluate()
         manager.notify_listeners()
         if self._writer and not self._writer.done():
             # Cancelling one script must not cancel another request on the shared writer.
             await asyncio.shield(self._writer)
+        expected = self.dim_level if action == "enter_standby" else self._active
         if (
             not manager.connected
             or manager.disconnecting
@@ -279,7 +373,7 @@ class AutoStandby:
         ):
             raise HomeAssistantError(self.error or "Volcano display request was interrupted")
 
-    def _evaluate(self, *, wake: bool = False) -> None:
+    def _evaluate(self) -> None:
         self.reset()
         if not self.manager.connected:
             return
@@ -294,20 +388,22 @@ class AutoStandby:
             self._mode = "Active"
         elif state.heat_state is False and state.pump_state is False:
             self._mode = "Idle"
-            if not self.standby_delay:
-                if wake:
-                    # Immediate standby resumes on the next activity.
-                    self._request(self._active)
-                else:
-                    self._dim()
-                return
-            self.standby_at = dt_util.utcnow() + timedelta(minutes=self.standby_delay)
+            self.standby_at = dt_util.utcnow() + timedelta(seconds=self.standby_delay)
             self._cancel = async_track_point_in_utc_time(
                 self.manager.hass, self._expired, self.standby_at
             )
         else:
             # Never dim on a missing or corrupt heat/air report.
             self.error = "Waiting for heater and air status."
+        if (
+            self._last_panel is not None
+            and self._restore_from is None
+            and self.manager.last_readings.led_brightness is None
+            and self.manager.can_read_brightness
+        ):
+            # Wait for a late read before overwriting an offline panel edit.
+            # Write-only displays can only confirm the level by acknowledging a write.
+            return
         self._request(self._active)
 
     @callback
@@ -319,18 +415,29 @@ class AutoStandby:
         self._dim()
         self.manager.notify_listeners()
 
-    def _dim(self) -> None:
+    def _dim(self, *, editing_preset: bool = False) -> None:
+        """Keep the saved preset even when the display is already dimmer."""
+        assert self._active is not None
+        level = min(self._active, self.standby_brightness)
+        current = self.manager.state.led_brightness
+        # An explicit slider edit can brighten a sleeping display up to normal.
+        if not editing_preset and current is not None:
+            level = min(level, current)
         self._mode = "Standby"
-        self._request(self.standby_brightness)
-        if self.pending is None:
-            self._remember_dim(self.standby_brightness)
+        self.dim_level = level
+        self._request(level)
 
     def _request(self, brightness: int | None) -> None:
         # If a write is in flight, keep the latest request even when it matches
         # the old reading. The pending write may change that reading.
         self.pending = brightness
         if self._writer is None or self._writer.done():
-            if brightness is None or brightness == self.manager.state.led_brightness:
+            # A dim must check the panel even if the cached value already matches.
+            if brightness is None or (
+                self._mode != "Standby"
+                and self._unconfirmed_write is None
+                and brightness == self.manager.state.led_brightness
+            ):
                 self.pending = None
                 return
             self._writer = self.manager.hass.async_create_task(
@@ -340,20 +447,32 @@ class AutoStandby:
     async def _apply(self) -> None:
         while (brightness := self.pending) is not None:
             dimming = self._mode == "Standby"
+            previous = self.manager.last_readings.led_brightness
             try:
                 await self.manager.async_apply_standby(brightness)
             except HomeAssistantError as err:
-                if self.manager.connected and self.manager.state.led_brightness is None:
-                    self._uncertain_level = brightness
+                check_failed = isinstance(err, BrightnessCheckError)
+                if not check_failed and self.manager.connected:
+                    self._unconfirmed_write = brightness, previous
                 if self.pending == brightness:
                     self._mode = None if self.enabled else "Disabled"
                     self._cancel_timer()
-                    self.error = f"Could not set display brightness to {brightness}%."
+                    self._resume_on_read = check_failed
+                    self.error = (
+                        "Could not read display brightness before dimming."
+                        if check_failed
+                        else f"Could not set display brightness to {brightness}%."
+                    )
                     _LOGGER.debug("Auto Standby brightness failed: %s", err)
             else:
                 if self.manager.connected and self.manager.state.led_brightness == brightness:
-                    self._uncertain_level = None
-                    self._remember_dim(brightness if dimming else None)
+                    self._unconfirmed_write = None
+                    if dimming and self.dim_level == brightness and self._active != brightness:
+                        # The display may already have been at the dim level when
+                        # normal brightness was raised. Check it again on wake.
+                        self._remember_dim(brightness)
+                    elif not dimming:
+                        self._remember_dim(None)
             if self.pending == brightness:
                 self.pending = None
                 self.manager.notify_listeners()

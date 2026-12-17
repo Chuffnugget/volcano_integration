@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from contextlib import ExitStack
 from functools import partial
 
 import voluptuous as vol
@@ -21,8 +22,9 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 
-from .bluetooth_coordinator import VolcanoBTManager
+from .bluetooth_coordinator import StopRequest, VolcanoBTManager, async_wait_for_stop
 from .const import (
+    BT_STATUS_CONNECTING,
     CONNECT_WAIT_TIMEOUT,
     DOMAIN,
     MAX_BRIGHTNESS,
@@ -43,14 +45,25 @@ from .stop_automation_runs import (
     async_stop_automation_runs,
     async_stop_selected_runs,
 )
+from .temperature_triggers import subscribe_samples
 
 _LOGGER = logging.getLogger(__name__)
 type VolcanoConfigEntry = ConfigEntry[VolcanoBTManager]
 
 
+def _number(value: float | str) -> float:
+    """Accept numeric template results without turning False into 0% brightness."""
+    if isinstance(value, bool):
+        raise vol.Invalid("Expected a number, got a boolean")
+    try:
+        return float(value)
+    except (TypeError, ValueError, OverflowError) as err:
+        raise vol.Invalid("Expected a number") from err
+
+
 def _whole_number(minimum: int, maximum: int) -> vol.All:
     """Check bounds before rounding settings and timeout seconds to the nearest integer."""
-    return vol.All(vol.Any(int, vol.Coerce(float)), vol.Range(min=minimum, max=maximum), round)
+    return vol.All(_number, vol.Range(min=minimum, max=maximum), round)
 
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
@@ -90,7 +103,7 @@ SERVICE_SCHEMAS = {
     "set_temperature": vol.Schema(
         {
             **TARGET_SCHEMA,
-            vol.Required("temperature"): vol.All(vol.Coerce(float), normalize_setpoint),
+            vol.Required("temperature"): vol.All(_number, normalize_setpoint),
             vol.Optional("wait_until_reached", default=True): cv.boolean,
         }
     ),
@@ -205,6 +218,7 @@ async def _async_stop_all(
     entry_id: str,
     address: str | None,
     manager: VolcanoBTManager | None,
+    request: StopRequest | None,
 ) -> None:
     """Cancel selected runs before the OFF writes, independently of the dashboard."""
     errors = await async_stop_selected_runs(hass, call)
@@ -225,18 +239,13 @@ async def _async_stop_all(
 
     try:
         if len(allowed) == 2:
-            await manager.async_stop_outputs()
+            await manager.async_stop_outputs(request=request)
         elif allowed:
-            await manager.write_gatt_command(*COMMANDS[allowed[0]])
+            await manager.write_gatt_command(*COMMANDS[allowed[0]], stop_request=request)
     except HomeAssistantError as err:
         errors.append(str(err))
     if errors:
         raise HomeAssistantError("; ".join(errors))
-
-
-def _log_detached_stop(task: asyncio.Task) -> None:
-    if not task.cancelled() and (error := task.exception()) is not None:
-        _LOGGER.error("Volcano Stop all failed after the caller left: %s", error)
 
 
 async def _handle_service(hass: HomeAssistant, call: ServiceCall) -> None:
@@ -248,21 +257,24 @@ async def _handle_service(hass: HomeAssistant, call: ServiceCall) -> None:
         entry = hass.config_entries.async_get_entry(entry_id)
         address = entry.data.get("bt_address") if entry is not None else None
         manager = hass.data[DOMAIN].get(entry_id)
-        if manager is not None and not manager.connected:
+        if (
+            manager is not None
+            and not manager.connected
+            and manager.state.bt_status != BT_STATUS_CONNECTING
+        ):
             manager = None
+        request = manager.capture_stop_request() if manager is not None else None
         # The caller can disappear mid-shutdown or be one of the scripts being stopped.
         operation = hass.async_create_task(
-            _async_stop_all(hass, call, entry_id, address, manager), "Volcano stop all"
+            _async_stop_all(hass, call, entry_id, address, manager, request), "Volcano stop all"
         )
+        # Bluetooth can finish connecting while the selected runs are cancelling.
         if manager is not None:
-            manager.async_track_stop_all(operation)
-        try:
-            await asyncio.shield(operation)
-        except asyncio.CancelledError:
-            operation.add_done_callback(_log_detached_stop)
-            raise
+            manager.async_track_stop(operation)
+        await async_wait_for_stop(operation)
         return
     manager = hass.data[DOMAIN][entry_id]
+    request = manager.capture_stop_request() if call.service in ("heat_off", "pump_off") else None
     await _async_check_permission(hass, call, manager, call.service)
     if call.service in DISPLAY_ACTIONS:
         await manager.standby.async_display_action(call.service)
@@ -280,7 +292,7 @@ async def _handle_service(hass: HomeAssistant, call: ServiceCall) -> None:
         await manager.async_user_disconnect()
     elif call.service in COMMANDS:
         uuid, payload = COMMANDS[call.service]
-        await manager.write_gatt_command(uuid, payload)
+        await manager.write_gatt_command(uuid, payload, stop_request=request)
     elif call.service == "set_temperature":
         await manager.set_heater_temperature(
             call.data["temperature"], wait=call.data["wait_until_reached"]
@@ -355,21 +367,22 @@ async def async_setup_entry(hass: HomeAssistant, entry: VolcanoConfigEntry) -> b
         hass.config_entries.async_update_entry(entry, unique_id=address.upper())
     manager = VolcanoBTManager(hass, address, config_entry_id=entry.entry_id)
     entry.runtime_data = manager
-    # This index only routes domain services across loaded entries.
-    managers[entry.entry_id] = manager
-    try:
-        # Reserve this address before any await so concurrent legacy duplicates
-        # cannot both load. Restore the resource after the final device was removed.
-        await _async_setup_optional_frontend(hass)
-        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-        events = VolcanoEvents(manager, entry.entry_id)
-        entry.async_on_unload(manager.async_add_listener(events.update))
-    except (Exception, asyncio.CancelledError):
-        hass.data[DOMAIN].pop(entry.entry_id, None)
-        await manager.async_shutdown()
-        await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-        del entry.runtime_data
-        raise
+    with ExitStack() as listeners:
+        try:
+            # A Connect action can arrive as soon as the address is reserved during reload.
+            events = VolcanoEvents(manager, entry.entry_id)
+            listeners.callback(manager.async_add_listener(events.update))
+            listeners.callback(subscribe_samples(hass, entry.entry_id, events.temperature_sample))
+            managers[entry.entry_id] = manager
+            await _async_setup_optional_frontend(hass)
+            await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+            entry.async_on_unload(listeners.pop_all().close)
+        except (Exception, asyncio.CancelledError):
+            hass.data[DOMAIN].pop(entry.entry_id, None)
+            await manager.async_shutdown()
+            await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+            del entry.runtime_data
+            raise
 
     async def shutdown(event) -> None:
         await manager.async_shutdown()

@@ -16,7 +16,7 @@ async def async_setup_entry(hass, entry, async_add_entities) -> None:
 class AutoStandbySwitch(StandbySetting, SwitchEntity):
     """Enable automatic display dimming for this Volcano."""
 
-    _attr_name = "Auto standby"
+    _attr_name = "Automatically dim display"
     _attr_icon = "mdi:brightness-auto"
 
     def __init__(self, manager, entry) -> None:

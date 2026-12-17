@@ -12,6 +12,41 @@ test("changing devices cancels a pending tap on the target", async ({
   assert.equal(await temperatureDialog().isVisible(), true);
 });
 
+for (const change of ["Stop all", "reconnect", "target rename", "unrelated refresh"]) {
+  test(`preset press across ${change}`, async ({ page, button, enablePresets, holdButton, presetButton }) => {
+    await page.setViewportSize({ width: 440, height: 1500 });
+    await enablePresets({ show_stop_all: true });
+    await holdButton('temperature-preset[data-celsius="230"]');
+    if (change === "Stop all") {
+      await button("stop-all").press("Enter");
+      await page.waitForFunction(() => !demo.card._stopping);
+    } else if (change === "reconnect") {
+      await page.evaluate(() => {
+        demo.update("connection", "DISCONNECTED");
+        demo.update("target", "170");
+        demo.update("connection", "CONNECTED");
+      });
+    } else {
+      await page.evaluate(change => {
+        if (change === "target rename") {
+          const old = demo.ids.target;
+          demo.ids.target = "number.new_target";
+          demo.registry.find(e => e.entity_id === old).entity_id = demo.ids.target;
+          demo.hass.states[demo.ids.target] = demo.hass.states[old];
+          delete demo.hass.states[old];
+        }
+        demo.registryChanged();
+      }, change);
+      await page.waitForFunction(() => !demo.card._loading);
+    }
+    await page.mouse.up();
+    const expected = change === "Stop all" ? ["stop_all"] : change === "unrelated refresh" ? ["set_value"] : [];
+    assert.deepEqual(await page.evaluate(() => demo.calls.map(c => c.service)), expected);
+    if (change !== "unrelated refresh") await presetButton(230).click();
+    assert.equal(await page.evaluate(() => demo.hass.states[demo.ids.target].state), "230");
+  });
+}
+
 for (const deviceUnit of ["C", "F"]) {
   for (const entityUnit of ["C", "F"]) {
     test(`presets and typed targets use ${deviceUnit} with an HA entity in ${entityUnit}`, async ({
@@ -180,6 +215,12 @@ test("preset names, visibility and collapse settings survive a YAML round trip",
   await openEditor();
   const row = temperature => page.locator(`volcano-hybrid-card-editor .preset-editor-row[data-celsius="${temperature}"]`);
   const all = page.locator("volcano-hybrid-card-editor .preset-select-all input");
+  for (const [celsius, fahrenheit] of [[170, 338], [180, 356], [230, 446]]) {
+    const label = `${celsius} °C / ${fahrenheit} °F`;
+    assert.equal(await row(celsius).locator("label").textContent(), label);
+    assert.ok(await row(celsius).getByRole("checkbox", { name: label }).isVisible());
+    assert.ok(await row(celsius).getByRole("textbox", { name: `Name for ${label} preset` }).isVisible());
+  }
   assert.deepEqual(await page.locator("volcano-hybrid-card .preset-value").allTextContents(), ["195 °C", "180 °C"]);
   assert.equal(await all.evaluate(el => el.indeterminate), true);
   await row(180).locator('input[type="text"]').fill("Start");

@@ -23,6 +23,64 @@ test("heat and air toggle on and off for exactly the selected device", async ({ 
   ]);
 });
 
+for (const [role, key, stop, start] of [
+  ["heat", "Enter", "heat_off", "heat_on"],
+  ["air", "Space", "pump_off", "pump_on"],
+  ["power", "Enter", "disconnect", "connect"],
+]) {
+  test(`releasing the mouse after a keyboard stop keeps ${role} off until a new click`, async ({
+    page, button, holdButton,
+  }) => {
+    if (role !== "power") await page.evaluate(role => demo.update(role, "ON"), role);
+    await holdButton(role);
+    await page.keyboard.press(key);
+    await page.waitForFunction(role => role === "power"
+      ? demo.hass.states[demo.ids.connection].state === "DISCONNECTED"
+      : demo.hass.states[demo.ids[role]].state === "OFF", role);
+    await page.mouse.up();
+    assert.deepEqual(await page.evaluate(() => demo.calls.map(call => call.service)), [stop]);
+    await button(role).click();
+    assert.deepEqual(await page.evaluate(() => demo.calls.map(call => call.service)), [stop, start]);
+  });
+}
+
+test("a held mouse press cannot follow a keyboard stop to a second device", async ({
+  page, holdButton, switchToSecondDevice,
+}) => {
+  await page.evaluate(() => demo.update("heat", "ON"));
+  await holdButton("heat");
+  await page.keyboard.press("Space");
+  await switchToSecondDevice();
+  await page.mouse.up();
+  assert.deepEqual(await page.evaluate(() => demo.calls.map(call => [call.service, call.data.device_id])), [
+    ["heat_off", "volcano-one"],
+  ]);
+});
+
+test("an assistive click works during a held mouse press and on its own", async ({
+  page, button, holdButton,
+}) => {
+  await page.evaluate(() => demo.update("heat", "ON"));
+  await holdButton("heat");
+  await button("heat").evaluate(el => el.click());
+  await page.mouse.up();
+  assert.deepEqual(await page.evaluate(() => demo.calls.map(call => call.service)), ["heat_off"]);
+  await button("heat").evaluate(el => el.click());
+  assert.deepEqual(await page.evaluate(() => demo.calls.map(call => call.service)), ["heat_off", "heat_on"]);
+});
+
+test("a pointer click needs its own uncancelled press", async ({ page, button }) => {
+  await button("heat").evaluate(el => {
+    el.dispatchEvent(new PointerEvent("pointerdown", { pointerId: 7 }));
+    el.dispatchEvent(new PointerEvent("click", { pointerId: 8, detail: 1 }));
+    el.dispatchEvent(new PointerEvent("pointercancel", { pointerId: 7 }));
+    el.dispatchEvent(new PointerEvent("click", { pointerId: 7, detail: 1 }));
+  });
+  assert.deepEqual(await page.evaluate(() => demo.calls), []);
+  await button("heat").click();
+  assert.deepEqual(await page.evaluate(() => demo.calls.map(call => call.service)), ["heat_on"]);
+});
+
 test("releasing OFF after an external stop cannot restart heat or air", async ({ page, button, holdButton }) => {
   for (const role of ["heat", "air"]) {
     await page.evaluate(role => demo.update(role, "ON"), role);
@@ -306,6 +364,50 @@ test("phone layout stays within the viewport and keyboard controls work", async 
   await button("heat").focus();
   await page.keyboard.press("Enter");
   assert.equal(await button("heat").getAttribute("aria-pressed"), "true");
+});
+
+for (const air of ["pump_on", "pump_off"]) {
+  test(`a slow ${air} leaves heater OFF and Disconnect available`, async ({ page, button }) => {
+    await page.evaluate(air => {
+      demo.update("heat", "ON");
+      demo.update("air", air === "pump_on" ? "OFF" : "ON");
+      demo.pauseServices = [air, "heat_off"];
+    }, air);
+    await button("air").click();
+    assert.equal(await button("heat").isEnabled(), true);
+    await button("heat").click();
+    for (const name of ["heat", "air", "increase"]) assert.equal(await button(name).isDisabled(), true);
+    assert.equal(await button("power").isEnabled(), true);
+    await button("power").click();
+    await page.evaluate(air => {
+      // Both earlier replies arrive after Disconnect has already stopped the device.
+      demo.confirm = false;
+      demo.resumeServices[air]();
+      demo.resumeServices.heat_off();
+    }, air);
+    assert.deepEqual(await page.evaluate(() => demo.calls.map(c => c.service)), [air, "heat_off", "disconnect"]);
+    assert.match(await page.locator(".status").textContent(), /Bluetooth disconnected/);
+  });
+}
+
+test("separate OFF confirmations can arrive in either order", async ({ page, button }) => {
+  await page.evaluate(() => {
+    demo.update("heat", "ON");
+    demo.update("air", "ON");
+    demo.confirm = false;
+  });
+  await button("heat").click();
+  assert.equal(await button("air").isEnabled(), true);
+  await button("air").click();
+  await page.evaluate(() => demo.update("air", "OFF"));
+  assert.equal(await button("air").isDisabled(), true);
+  assert.equal(await button("heat").isDisabled(), true);
+  assert.equal(await button("power").isEnabled(), true);
+  assert.match(await page.locator(".status").textContent(), /Waiting for heat/);
+  await page.evaluate(() => demo.update("heat", "OFF"));
+  assert.equal(await button("heat").isEnabled(), true);
+  assert.equal(await button("air").isEnabled(), true);
+  assert.deepEqual(await page.evaluate(() => demo.calls.map(c => c.service)), ["heat_off", "pump_off"]);
 });
 
 test("OFF takes priority over a pending temperature change", async ({ page, button, iconLit }) => {

@@ -229,6 +229,42 @@ async def test_failed_off_write_still_attempts_other_output_and_keeps_connection
     assert not manager.connected
 
 
+@pytest.mark.parametrize("cancel_caller", [False, True])
+async def test_connection_wait_resumes_after_failed_disconnect(manager, peripheral, cancel_caller):
+    peripheral.values[UUID_PUMP_NOTIFICATIONS] = bytes.fromhex("2020")
+    await connect_manager(manager)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def write(characteristic, data, **kwargs):
+        if characteristic.uuid == UUID_PUMP_OFF:
+            # The last status arrives while Disconnect still owns the link.
+            peripheral.notification_callback(None, peripheral.values[UUID_PUMP_NOTIFICATIONS])
+            started.set()
+            await release.wait()
+            raise BleakError("Pump command refused")
+        await peripheral.write(characteristic, data, **kwargs)
+
+    peripheral.write_gatt_char.side_effect = write
+    disconnect = asyncio.create_task(manager.async_user_disconnect())
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        if cancel_caller:
+            disconnect.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await disconnect
+        waiter = asyncio.create_task(manager.wait_until_connected(0.5, wait_for_request=True))
+        await drain()
+        assert not waiter.done()
+    finally:
+        release.set()
+    if not cancel_caller:
+        with pytest.raises(HomeAssistantError, match="still connected"):
+            await disconnect
+    await waiter
+    assert manager.connected and not manager.disconnecting
+    assert manager.state.pump_state is True
+
+
 @pytest.mark.parametrize("status", [bytes.fromhex("2020"), b"\x00"])
 async def test_unconfirmed_outputs_leave_bluetooth_open(manager, peripheral, monkeypatch, status):
     await connect_manager(manager)

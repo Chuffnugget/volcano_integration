@@ -12,7 +12,7 @@ async def async_setup_entry(hass, entry, async_add_entities) -> None:
 
 class VolcanoTemperatureUnit(VolcanoEntity, SelectEntity):
     _attr_has_entity_name = True
-    _attr_name = "Temperature unit"
+    _attr_name = "Device temperature unit"
     _attr_icon = "mdi:temperature-celsius"
     _attr_entity_category = EntityCategory.CONFIG
     _attr_options = ["°C", "°F"]

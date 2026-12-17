@@ -1,6 +1,19 @@
 const assert = require("node:assert/strict");
 const { test, cardResets } = require("./helpers.cjs");
 
+test("a mouse release cannot restart a script stopped with the keyboard", async ({
+  page, holdButton, enableScriptButtons, scriptButton,
+}) => {
+  await enableScriptButtons();
+  const session = scriptButton("script.session");
+  await session.click();
+  await holdButton('script-run[data-entity="script.session"]');
+  await page.keyboard.press("Enter");
+  assert.equal(await session.locator(".script-state").textContent(), "Run script");
+  await page.mouse.up();
+  assert.deepEqual(await page.evaluate(() => demo.calls.map(call => call.service)), ["turn_on", "turn_off"]);
+});
+
 test("releasing a finished script button cannot restart it", async ({
   page, holdButton, enableScriptButtons, scriptButton,
 }) => {
@@ -23,6 +36,31 @@ test("releasing a finished script button cannot restart it", async ({
   }
   await session.press("Space");
   assert.deepEqual(await page.evaluate(() => demo.calls.map(call => call.service)), ["turn_on"]);
+});
+
+test("an external run invalidates a held Run press even if the script is idle again", async ({
+  page, holdButton, enableScriptButtons, scriptButton,
+}) => {
+  await enableScriptButtons();
+  await holdButton('script-run[data-entity="script.session"]');
+  await page.evaluate(() => {
+    const script = demo.hass.states["script.session"];
+    script.state = "on"; demo.card.hass = demo.hass;
+    script.state = "off"; demo.card.hass = demo.hass;
+  });
+  await page.mouse.up();
+  const session = scriptButton("script.session");
+  await session.focus();
+  await page.keyboard.down("Space");
+  await page.evaluate(() => {
+    // A short run can finish before Home Assistant publishes the next update.
+    demo.hass.states["script.session"].attributes.last_triggered = new Date().toISOString();
+    demo.card.hass = demo.hass;
+  });
+  await page.keyboard.up("Space");
+  assert.deepEqual(await page.evaluate(() => demo.calls), []);
+  await session.click();
+  assert.deepEqual(await page.evaluate(() => demo.calls.map(c => c.service)), ["turn_on"]);
 });
 
 test("button order and visibility leave Stop all targets unchanged", async ({ page, enableScriptButtons }) => {
@@ -330,6 +368,46 @@ test("a script can stop during a device command", async ({ page, button, enableS
   assert.equal(await page.evaluate(() => demo.hass.states["script.session"].state), "on");
   assert.equal(await scriptButton("script.session").isDisabled(), false);
 });
+
+for (const stopped of [true, false]) {
+  const name = stopped ? "a script restarts before its Stop reply" : "a new script start time alone cannot confirm Stop";
+  test(name, async ({ page, enableScriptButtons, scriptButton }) => {
+    await enableScriptButtons();
+    await page.clock.install();
+    const session = scriptButton("script.session");
+    const label = session.locator(".script-state");
+    await page.evaluate(() => {
+      const state = demo.hass.states["script.session"];
+      state.state = "on";
+      state.attributes.current = 1;
+      state.attributes.last_triggered = "2026-11-19T12:00:00Z";
+      demo.card.hass = demo.hass;
+      demo.pauseServices = ["turn_off"];
+      demo.confirm = false;
+    });
+    await session.click();
+    await page.evaluate(stopped => {
+      const state = demo.hass.states["script.session"];
+      if (stopped) {
+        state.state = "off";
+        state.attributes.current = 0;
+        demo.card.hass = demo.hass;
+      }
+      state.state = "on";
+      state.attributes.current = stopped ? 1 : 2;
+      state.attributes.last_triggered = "2026-11-19T12:00:01Z";
+      demo.card.hass = demo.hass;
+      demo.resumeServices.turn_off();
+    }, stopped);
+    assert.equal(await session.isEnabled(), stopped);
+    await page.clock.runFor(5100);
+    assert.equal(await label.textContent(), stopped ? "Running · Stop" : "Could not confirm the script stopped.");
+    await page.evaluate(() => { demo.confirm = true; demo.pauseServices = []; });
+    await session.click();
+    assert.deepEqual(await page.evaluate(() => demo.calls.map(c => c.service)), ["turn_off", "turn_off"]);
+    assert.equal(await label.textContent(), "Run script");
+  });
+}
 
 test("duplicate stops are ignored until confirmation or timeout", async ({ page, enableScriptButtons, scriptButton }) => {
   await enableScriptButtons();

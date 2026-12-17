@@ -29,7 +29,7 @@ async def test_display_brightness_keeps_registered_id_and_name(
     assert await hass.config_entries.async_reload(entry.entry_id)
     assert registry.async_get_entity_id("number", DOMAIN, unique_id) == old_id
     registered = registry.async_get(old_id)
-    assert registered.original_name == "Display brightness"
+    assert registered.original_name == "Current display brightness"
     assert registered.name == custom_name
 
 

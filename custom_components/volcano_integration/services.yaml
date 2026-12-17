@@ -28,7 +28,7 @@ connect:
 
 disconnect:
   name: Disconnect
-  description: Turn off heat and air before disconnecting. If the Volcano is still connecting, cancel retries.
+  description: Turn off heat and air, then dim the display if Auto Standby is enabled and disconnect. If still connecting, cancel retries.
   fields:
     device_id:
       name: Device
@@ -39,7 +39,7 @@ disconnect:
 
 wake_display:
   name: Wake display
-  description: Restore the active brightness. If idle, restart the timer. With zero delay the display stays awake until the next activity. Requires Auto Standby.
+  description: Restore the active brightness and restart the countdown if idle. Requires Auto Standby.
   fields:
     device_id:
       name: Device
@@ -61,7 +61,7 @@ enter_standby:
 
 restart_standby_countdown:
   name: Restart standby countdown
-  description: Wake the idle display and start the full Auto Standby delay. Requires a delay above zero with heat and air off.
+  description: Wake the display and restart the Auto Standby countdown. Heat and air must both be off.
   fields:
     device_id:
       name: Device

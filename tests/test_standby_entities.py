@@ -6,7 +6,7 @@ import pytest
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 
 from custom_components.volcano_integration.bluetooth_coordinator import SETTINGS_READS
 from custom_components.volcano_integration.const import (
@@ -17,6 +17,7 @@ from custom_components.volcano_integration.const import (
 )
 
 from .conftest import connect_manager, drain
+from .test_standby import expire_countdown
 
 
 def entity_id(hass, manager, platform, key):
@@ -35,26 +36,45 @@ async def set_number(hass, manager, key, value):
 
 
 @pytest.mark.parametrize(
-    ("key", "default", "maximum", "unit"),
+    ("key", "default", "minimum", "maximum", "unit"),
     [
-        ("standby_brightness", 10, 100, "%"),
-        ("active_brightness", None, 100, "%"),
-        ("standby_delay", 5, 60, "min"),
+        ("standby_brightness", 10, 0, 100, "%"),
+        ("active_brightness", None, 0, 100, "%"),
+        ("standby_delay", 300, 10, 300, "s"),
     ],
 )
-async def test_standby_sliders_before_connect(hass, integration, key, default, maximum, unit):
+async def test_standby_sliders_before_connect(
+    hass, integration, key, default, minimum, maximum, unit
+):
     slider = hass.states.get(entity_id(hass, integration, "number", key))
     if default is None:
         assert slider.state == "unknown"
     else:
         assert float(slider.state) == default
     assert slider.attributes["mode"] == "slider"
-    assert slider.attributes["min"] == 0
+    assert slider.attributes["min"] == minimum
     assert slider.attributes["max"] == maximum
     assert slider.attributes["step"] == 1
     assert slider.attributes["unit_of_measurement"] == unit
-    with pytest.raises(ServiceValidationError):
-        await set_number(hass, integration, key, maximum + 1)
+    for invalid in (minimum - 1, maximum + 1):
+        with pytest.raises(ServiceValidationError):
+            await set_number(hass, integration, key, invalid)
+
+
+@pytest.mark.parametrize(("minutes", "seconds"), [(0, 10), (1, 60), (5, 300), (60, 300)])
+async def test_saved_delay_converts_minutes_once(hass, entry, integration, minutes, seconds):
+    slider = entity_id(hass, integration, "number", "standby_delay")
+    saved = {"active_brightness": 70, "standby_brightness": 0, "restore_from": 0}
+    hass.config_entries.async_update_entry(
+        entry, options={"auto_standby": {**saved, "standby_delay": minutes}, "other": True}
+    )
+    for _ in range(2):
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        assert float(hass.states.get(slider).state) == seconds
+        assert entry.options["auto_standby"]["standby_delay_seconds"] == seconds
+        assert "standby_delay" not in entry.options["auto_standby"]
+        assert saved.items() <= entry.options["auto_standby"].items()
+        assert entry.options["other"] is True
 
 
 async def test_standby_preferences_survive_reload_without_a_connection(
@@ -79,6 +99,21 @@ async def test_standby_preferences_survive_reload_without_a_connection(
     peripheral.write_gatt_char.assert_not_awaited()
 
 
+async def test_dimmed_slider_tracks_normal_brightness_and_keeps_the_preset(hass, integration):
+    slider = entity_id(hass, integration, "number", "standby_brightness")
+    await set_number(hass, integration, "active_brightness", 70)
+    await set_number(hass, integration, "standby_brightness", 40)
+    for normal in (20, 0, 80):
+        await set_number(hass, integration, "active_brightness", normal)
+        dimmed = hass.states.get(slider)
+        assert dimmed.attributes["max"] == normal
+        assert float(dimmed.state) == min(normal, 40)
+        with pytest.raises(ServiceValidationError):
+            await set_number(hass, integration, "standby_brightness", normal + 1)
+    await set_number(hass, integration, "standby_brightness", 80)
+    assert float(hass.states.get(slider).state) == 80
+
+
 async def test_standby_delay_is_local_to_one_volcano(hass, integration):
     second = MockConfigEntry(
         domain=DOMAIN, title="Second Volcano", version=2, data={"bt_address": "11:22:33:44:55:66"}
@@ -86,11 +121,11 @@ async def test_standby_delay_is_local_to_one_volcano(hass, integration):
     second.add_to_hass(hass)
     assert await hass.config_entries.async_setup(second.entry_id)
     try:
-        await set_number(hass, integration, "standby_delay", 0)
+        await set_number(hass, integration, "standby_delay", 37)
         first_id = entity_id(hass, integration, "number", "standby_delay")
         second_id = entity_id(hass, second.runtime_data, "number", "standby_delay")
-        assert float(hass.states.get(first_id).state) == 0
-        assert float(hass.states.get(second_id).state) == 5
+        assert float(hass.states.get(first_id).state) == 37
+        assert float(hass.states.get(second_id).state) == 300
     finally:
         await hass.config_entries.async_unload(second.entry_id)
 
@@ -114,9 +149,8 @@ async def test_manual_brightness_clears_failed_restore(hass, integration, periph
     await connect_manager(integration)
     status = entity_id(hass, integration, "sensor", "standby_status")
     switch = entity_id(hass, integration, "switch", "auto_standby")
-    await set_number(hass, integration, "standby_delay", 0)
     await hass.services.async_call("switch", "turn_on", {"entity_id": switch}, blocking=True)
-    await drain()
+    await expire_countdown(hass, integration.standby)
     assert integration.state.led_brightness == 10
 
     peripheral.refused_writes.add(UUID_LED_BRIGHTNESS)
@@ -137,7 +171,9 @@ async def test_manual_brightness_clears_failed_restore(hass, integration, periph
     assert "error" not in hass.states.get(status).attributes
 
 
-async def test_standby_countdown_is_independent_of_auto_shutoff(hass, integration, peripheral):
+async def test_standby_countdown_is_independent_of_auto_shutoff(
+    hass, integration, peripheral, freezer
+):
     peripheral.values[UUID_PUMP_NOTIFICATIONS] = bytes(2)
     await connect_manager(integration)
     switch = entity_id(hass, integration, "switch", "auto_standby")
@@ -162,7 +198,15 @@ async def test_standby_countdown_is_independent_of_auto_shutoff(hass, integratio
     peripheral.notification_callback(None, bytes(2))
     await drain()
 
-    await set_number(hass, integration, "standby_delay", 0)
+    await set_number(hass, integration, "standby_delay", 10)
+    assert integration.standby.standby_at == dt_util.utcnow() + timedelta(seconds=10)
+    freezer.tick(9)
+    async_fire_time_changed(hass, dt_util.utcnow())
+    await drain()
+    assert hass.states.get(status).state == "Idle"
+    peripheral.write_gatt_char.assert_not_awaited()
+    freezer.tick(1)
+    async_fire_time_changed(hass, dt_util.utcnow())
     await drain()
     assert hass.states.get(status).state == "Standby"
     assert "standby_at" not in hass.states.get(status).attributes

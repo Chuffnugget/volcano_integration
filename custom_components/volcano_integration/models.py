@@ -12,6 +12,7 @@ class VolcanoState:
     bt_status: str = BT_STATUS_DISCONNECTED
     connection_requested: bool = False
     current_temperature: float | None = None
+    temperature_below_range: bool = False
     target_temperature: float | None = None
     temperature_unit: str | None = None
     temperature_unit_fallback: str | None = None

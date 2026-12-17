@@ -24,7 +24,7 @@ from .const import (
     UUID_LED_BRIGHTNESS,
 )
 from .entity import StandbySetting, VolcanoEntity
-from .standby import MAX_STANDBY_DELAY
+from .standby import MAX_STANDBY_DELAY, MIN_STANDBY_DELAY
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -56,7 +56,7 @@ NUMBERS = (
         uuid=UUID_LED_BRIGHTNESS,
         state_field="led_brightness",
         setter="set_led_brightness",
-        name="Display brightness",
+        name="Current display brightness",
         has_entity_name=True,
         icon="mdi:brightness-5",
         native_min_value=MIN_BRIGHTNESS,
@@ -86,7 +86,7 @@ NUMBERS = (
 STANDBY_NUMBERS = (
     NumberEntityDescription(
         key="standby_brightness",
-        name="Standby brightness",
+        name="Dimmed display brightness",
         icon="mdi:brightness-4",
         native_min_value=MIN_BRIGHTNESS,
         native_max_value=MAX_BRIGHTNESS,
@@ -94,7 +94,7 @@ STANDBY_NUMBERS = (
     ),
     NumberEntityDescription(
         key="active_brightness",
-        name="Active brightness",
+        name="Normal display brightness",
         icon="mdi:brightness-7",
         native_min_value=MIN_BRIGHTNESS,
         native_max_value=MAX_BRIGHTNESS,
@@ -102,12 +102,12 @@ STANDBY_NUMBERS = (
     ),
     NumberEntityDescription(
         key="standby_delay",
-        name="Standby delay",
+        name="Dim display after inactivity",
         icon="mdi:timer-sand",
-        native_min_value=0,
+        native_min_value=MIN_STANDBY_DELAY,
         native_max_value=MAX_STANDBY_DELAY,
-        # Keep the display timer in minutes regardless of HA's duration preferences.
-        native_unit_of_measurement=UnitOfTime.MINUTES,
+        # Keep one-second steps regardless of HA's duration preferences.
+        native_unit_of_measurement=UnitOfTime.SECONDS,
     ),
 )
 
@@ -131,7 +131,18 @@ class StandbyNumber(StandbySetting, NumberEntity):
         self.entity_description = description
 
     @property
+    def native_max_value(self) -> float:
+        if self.entity_description.key == "standby_brightness":
+            normal = self.manager.standby.active_brightness
+            if normal is not None:
+                return normal
+        return super().native_max_value
+
+    @property
     def native_value(self) -> int | None:
+        if self.entity_description.key == "standby_brightness":
+            # Lowering normal brightness temporarily caps the saved dimmed preset.
+            return min(self.manager.standby.standby_brightness, int(self.native_max_value))
         return getattr(self.manager.standby, self.entity_description.key)
 
     async def async_set_native_value(self, value: float) -> None:

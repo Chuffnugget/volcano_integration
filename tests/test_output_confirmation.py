@@ -7,6 +7,7 @@ from bleak import BleakError
 from bleak.exc import BleakCharacteristicNotFoundError
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.setup import async_setup_component
+from pytest_homeassistant_custom_component.common import async_capture_events
 
 from custom_components.volcano_integration import bluetooth_coordinator as bt
 from custom_components.volcano_integration.const import (
@@ -22,6 +23,7 @@ from custom_components.volcano_integration.const import (
     UUID_PUMP_ON,
     UUID_TEMP,
 )
+from custom_components.volcano_integration.events import EVENT_TYPE
 
 from .conftest import connect_manager, drain
 
@@ -930,11 +932,19 @@ async def test_expired_start_cannot_undo_a_newer_start(manager, peripheral, monk
     ]
 
 
-async def test_stopping_script_during_disconnect_finishes_both_off_writes(
-    hass, integration, peripheral
+@pytest.mark.parametrize(
+    ("action", "commands", "remaining"),
+    [
+        ("heat_off", [UUID_HEAT_OFF], PUMP_ENABLED_MASK),
+        ("pump_off", [UUID_PUMP_OFF], HEATER_ENABLED_MASK),
+        ("disconnect", [UUID_HEAT_OFF, UUID_PUMP_OFF], 0),
+    ],
+)
+async def test_stopping_script_during_shutdown_finishes_off_writes(
+    hass, integration, peripheral, action, commands, remaining
 ):
     assert await async_setup_component(hass, "trace", {})
-    script = {"sequence": [{"action": f"{DOMAIN}.disconnect"}]}
+    script = {"sequence": [{"action": f"{DOMAIN}.{action}"}]}
     assert await async_setup_component(hass, "script", {"script": {"finish": script}})
     peripheral.values[UUID_PUMP_NOTIFICATIONS] = (HEATER_ENABLED_MASK | PUMP_ENABLED_MASK).to_bytes(
         2, "little"
@@ -944,10 +954,10 @@ async def test_stopping_script_during_disconnect_finishes_both_off_writes(
     release = asyncio.Event()
 
     async def write(characteristic, data, **kwargs):
-        await peripheral.write(characteristic, data, **kwargs)
-        if characteristic.uuid == UUID_HEAT_OFF:
+        if characteristic.uuid == commands[0]:
             started.set()
             await release.wait()
+        await peripheral.write(characteristic, data, **kwargs)
 
     peripheral.write_gatt_char.side_effect = write
     target = {"entity_id": "script.finish"}
@@ -963,13 +973,230 @@ async def test_stopping_script_during_disconnect_finishes_both_off_writes(
             release.set()
         await cancelled
         await hass.async_block_till_done()
-    assert [call.args[0].uuid for call in peripheral.write_gatt_char.await_args_list] == [
+    assert [call.args[0].uuid for call in peripheral.write_gatt_char.await_args_list] == commands
+    assert peripheral.values[UUID_PUMP_NOTIFICATIONS] == remaining.to_bytes(2, "little")
+    if action == "disconnect":
+        peripheral.disconnect.assert_awaited_once()
+        assert not integration.connected and not integration.connection_requested
+    else:
+        assert integration.connected
+        assert integration.state.heat_state is bool(remaining & HEATER_ENABLED_MASK)
+        assert integration.state.pump_state is bool(remaining & PUMP_ENABLED_MASK)
+
+
+@pytest.mark.parametrize("notify_only", [False, True])
+@pytest.mark.parametrize("applied", [False, True])
+async def test_rollback_needs_a_fresh_off_report(
+    hass, integration, peripheral, monkeypatch, notify_only, applied
+):
+    monkeypatch.setattr(bt, "IO_TIMEOUT", 0.15)
+    peripheral.values[UUID_PUMP_NOTIFICATIONS] = bytes(2)
+    if notify_only:
+        peripheral.notify_only(UUID_PUMP_NOTIFICATIONS)
+        peripheral.properties[UUID_HEAT_OFF] = ["write-without-response"]
+    await connect_manager(integration)
+    events = async_capture_events(hass, EVENT_TYPE)
+    peripheral.notification_callback(None, bytes(2))
+
+    async def write(characteristic, data, **kwargs):
+        if characteristic.uuid == UUID_HEAT_ON:
+            await peripheral.write(characteristic, data, **kwargs)
+            raise BleakError("Start reply lost")
+        if applied:
+            await peripheral.write(characteristic, data, **kwargs)
+            if notify_only:
+                peripheral.notification_callback(None, bytes(2))
+
+    peripheral.write_gatt_char.side_effect = write
+    with pytest.raises(HomeAssistantError, match="confirm"):
+        await integration.write_gatt_command(UUID_HEAT_ON, b"\x01")
+    await drain()
+    assert [c.args[0].uuid for c in peripheral.write_gatt_char.await_args_list] == [
+        UUID_HEAT_ON,
         UUID_HEAT_OFF,
-        UUID_PUMP_OFF,
     ]
+    assert (peripheral.values[UUID_PUMP_NOTIFICATIONS] == bytes(2)) is applied
+    failures = [event.data for event in events if event.data["type"] == "shutdown_failed"]
+    if applied:
+        assert not failures
+        assert integration.state.heat_state is False
+    else:
+        assert len(failures) == 1
+        assert failures[0]["action"] == "rollback"
+        assert failures[0]["outputs"] == ["heat"]
+        assert integration.state.heat_state is not False
+
+
+async def test_stop_all_can_confirm_a_pending_rollback(hass, integration, peripheral, monkeypatch):
+    monkeypatch.setattr(bt, "OFF_READ_GRACE", 0.03)
+    peripheral.values[UUID_PUMP_NOTIFICATIONS] = PUMP_ENABLED_MASK.to_bytes(2, "little")
+    await connect_manager(integration)
+    events = async_capture_events(hass, EVENT_TYPE)
+    reading = stall_first_status_read(peripheral, UUID_HEAT_OFF)
+
+    async def lose_start_reply(characteristic, data, **kwargs):
+        await peripheral.write(characteristic, data, **kwargs)
+        if characteristic.uuid == UUID_HEAT_ON:
+            raise BleakError("Start reply lost")
+
+    peripheral.write_gatt_char.side_effect = lose_start_reply
+    start = asyncio.create_task(integration.write_gatt_command(UUID_HEAT_ON, b"\x01"))
+    async with asyncio.timeout(2):
+        await reading.wait()
+        await integration.async_stop_outputs()
+        with pytest.raises(HomeAssistantError, match="confirm"):
+            await start
+    await drain()
+    assert_stopped_and_connected(integration, peripheral)
+    assert not any(event.data["type"] == "shutdown_failed" for event in events)
+
+
+@pytest.mark.parametrize("action", ["stop_all", "heat_off", "pump_off"])
+async def test_off_while_opening_the_first_connection(hass, integration, ble, peripheral, action):
+    peripheral.values[UUID_PUMP_NOTIFICATIONS] = bytes.fromhex("2020")
+    opening, release = asyncio.Event(), asyncio.Event()
+    connect = ble.side_effect
+
+    async def delayed_connect(*args, **kwargs):
+        opening.set()
+        await release.wait()
+        return await connect(*args, **kwargs)
+
+    ble.side_effect = delayed_connect
+    try:
+        await hass.services.async_call(
+            DOMAIN, "connect", {"wait_until_connected": False}, blocking=True
+        )
+        await asyncio.wait_for(opening.wait(), 1)
+        stop = asyncio.create_task(hass.services.async_call(DOMAIN, action, {}, blocking=True))
+        await drain()
+        assert not stop.done()
+    finally:
+        release.set()
+    await stop
+    assert integration.connected
+    assert integration.state.heat_state == (action == "pump_off")
+    assert integration.state.pump_state == (action == "heat_off")
+
+
+@pytest.mark.parametrize("action", ["stop_all", "heat_off", "pump_off"])
+async def test_off_queued_during_disconnect_shares_confirmation(
+    hass, integration, peripheral, action
+):
+    peripheral.values[UUID_PUMP_NOTIFICATIONS] = bytes.fromhex("2020")
+    await connect_manager(integration)
+    events = async_capture_events(hass, EVENT_TYPE)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def write(characteristic, data, **kwargs):
+        if characteristic.uuid == UUID_HEAT_OFF:
+            started.set()
+            await release.wait()
+        await peripheral.write(characteristic, data, **kwargs)
+
+    peripheral.write_gatt_char.side_effect = write
+    disconnect = asyncio.create_task(integration.async_user_disconnect())
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        stop = asyncio.create_task(hass.services.async_call(DOMAIN, action, {}, blocking=True))
+        await drain()
+        assert integration._off_waiters == 1
+    finally:
+        release.set()
+    await asyncio.gather(disconnect, stop)
+    await drain()
     assert peripheral.values[UUID_PUMP_NOTIFICATIONS] == bytes(2)
-    peripheral.disconnect.assert_awaited_once()
-    assert not integration.connected and not integration.connection_requested
+    assert peripheral.write_gatt_char.await_count == 2
+    assert not integration.connected
+    assert not any(event.data["type"] == "shutdown_failed" for event in events)
+    # A new request after the link closed cannot reuse Disconnect's reading.
+    with pytest.raises(HomeAssistantError, match="not connected"):
+        await hass.services.async_call(DOMAIN, action, {}, blocking=True)
+
+
+@pytest.mark.parametrize("report", ["fresh", "cached", "absent"])
+async def test_queued_stop_requires_new_off_report(manager, peripheral, monkeypatch, report):
+    monkeypatch.setattr(bt, "IO_TIMEOUT", 0.1)
+    peripheral.notify_only(UUID_PUMP_NOTIFICATIONS)
+    await connect_manager(manager)
+    if report == "cached":
+        peripheral.notification_callback(None, bytes(2))
+
+    async def write(characteristic, data, **kwargs):
+        await peripheral.write(characteristic, data, **kwargs)
+        if report == "fresh" and characteristic.uuid == UUID_PUMP_OFF:
+            peripheral.notification_callback(None, bytes(2))
+
+    peripheral.write_gatt_char.side_effect = write
+    async with manager._io_lock:
+        disconnect = asyncio.create_task(manager.async_user_disconnect())
+        await drain()
+        stop = asyncio.create_task(manager.async_stop_outputs())
+        await drain()
+        assert manager._off_waiters == 2
+    await disconnect
+    if report == "fresh":
+        await stop
+    else:
+        with pytest.raises(HomeAssistantError, match="not connected"):
+            await stop
+
+
+@pytest.mark.parametrize("action", ["heat_off", "stop_all"])
+async def test_cancelled_off_reports_late_write_failure(hass, integration, peripheral, action):
+    await connect_manager(integration)
+    events = async_capture_events(hass, EVENT_TYPE)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def refuse(*args, **kwargs):
+        started.set()
+        await release.wait()
+        raise BleakError("OFF rejected")
+
+    peripheral.write_gatt_char.side_effect = refuse
+    stop = asyncio.create_task(hass.services.async_call(DOMAIN, action, {}, blocking=True))
+    await asyncio.wait_for(started.wait(), 1)
+    stop.cancel()
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await stop
+    finally:
+        release.set()
+    await hass.async_block_till_done()
+    failures = [event.data for event in events if event.data["type"] == "shutdown_failed"]
+    assert [event["action"] for event in failures] == [action]
+    assert integration.state.heat_state is not False
+
+
+@pytest.mark.parametrize(
+    ("on", "mask", "pending", "other"),
+    [
+        (UUID_HEAT_ON, HEATER_ENABLED_MASK, "heating", "air"),
+        (UUID_PUMP_ON, PUMP_ENABLED_MASK, "air", "heating"),
+    ],
+)
+async def test_lost_link_during_start_reports_unconfirmed_shutdown(
+    hass, integration, peripheral, on, mask, pending, other
+):
+    peripheral.values[UUID_PUMP_NOTIFICATIONS] = bytes(2)
+    await connect_manager(integration)
+    events = async_capture_events(hass, EVENT_TYPE)
+
+    async def drop_after_write(characteristic, data, **kwargs):
+        await peripheral.write(characteristic, data, **kwargs)
+        peripheral.drop()
+
+    peripheral.write_gatt_char.side_effect = drop_after_write
+    with pytest.raises(HomeAssistantError):
+        await integration.write_gatt_command(on, b"\x01")
+    await drain()
+    (loss,) = [event.data for event in events if event.data["type"] == "connection_lost"]
+    assert loss[pending] is None
+    assert loss[other] is False
+    failures = [event.data for event in events if event.data["type"] == "shutdown_failed"]
+    assert [event["action"] for event in failures] == ["rollback"]
+    assert peripheral.values[UUID_PUMP_NOTIFICATIONS] == mask.to_bytes(2, "little")
+    peripheral.write_gatt_char.assert_awaited_once()
 
 
 @pytest.mark.parametrize("acknowledged", [False, True])

@@ -1,17 +1,21 @@
 """Automation events for one Volcano. Device triggers filter by its HA device ID."""
 
+from dataclasses import dataclass
+from datetime import datetime
 from typing import TYPE_CHECKING
 
 from homeassistant.core import callback
 from homeassistant.helpers import device_registry as dr
 
-from .const import DOMAIN
+from .const import DOMAIN, TEMP_POLL_INTERVAL
 from .models import VolcanoState
 
 if TYPE_CHECKING:
     from .bluetooth_coordinator import VolcanoBTManager
 
 EVENT_TYPE = f"{DOMAIN}_event"
+# Don't let a later recovery replay a crossing that is no longer fresh.
+CROSSING_TIMEOUT = 5 * TEMP_POLL_INTERVAL
 TRIGGER_TYPES = (
     "connected",
     "disconnected",
@@ -57,6 +61,22 @@ def fire_device_event(
             return
 
 
+@dataclass(frozen=True)
+class _Crossing:
+    """Keep the original sample's context across verification retries."""
+
+    heater_cycle_revision: int
+    deadline: float
+
+    def expired(self, manager: "VolcanoBTManager") -> bool:
+        # A panel start can be discovered in the same poll. A later start
+        # from HA cannot make this sample part of the new cycle.
+        return (
+            manager.heater_cycle_revision != self.heater_cycle_revision
+            or manager.hass.loop.time() > self.deadline
+        )
+
+
 class VolcanoEvents:
     """Emit changes once, without replaying device settings on each reconnect."""
 
@@ -64,11 +84,13 @@ class VolcanoEvents:
         self.manager = manager
         self._entry_id = entry_id
         self._previous: VolcanoState | None = None
+        self._last_connected_state = manager.state
+        self._session_active: bool | None = None
         self._reached = False
-        self._crossing: object | None = None
+        self._crossing: _Crossing | None = None
         self._checking = False
         self._enabled = manager.standby.enabled
-        self._countdown_delay: int | None = None
+        self._countdown_deadline: datetime | None = None
         self._dimmed = False
         self._error: str | None = None
         self._recovering = False
@@ -86,15 +108,19 @@ class VolcanoEvents:
         previous = self._previous
         if not self.manager.connected:
             self._previous = None
+            self._session_active = None
             self._crossing = None
-            self._countdown_delay = None
+            self._countdown_deadline = None
             self._dimmed = self._reached = False
             self._error = None
             if previous is not None:
                 self._fire("disconnected")
                 if self.manager.reconnecting:
                     self._recovering = True
-                    outputs = {"heating": previous.heat_state, "air": previous.pump_state}
+                    # Last valid readings can still say OFF during a pending
+                    # start. Report that uncertainty but keep the last-ON alert.
+                    state = self._last_connected_state
+                    outputs = {"heating": state.heat_state, "air": state.pump_state}
                     self._fire("connection_lost", **outputs)
                     if previous.heat_state:
                         self._fire("connection_lost_while_heating", **outputs)
@@ -102,6 +128,7 @@ class VolcanoEvents:
                 self._recovering = False
             return
 
+        self._last_connected_state = self.manager.state
         self._previous = self.manager.last_readings
         if previous is None:
             self._fire("connected")
@@ -112,29 +139,50 @@ class VolcanoEvents:
             self._dimmed = standby.status == "Standby"
         else:
             self._device_changes(previous, self._previous)
+        self._update_session()
 
         if self.manager.disconnecting:
             return
         if standby.error and standby.error != self._error:
             self._fire("standby_error", message=standby.error)
         self._error = standby.error
-        if standby.standby_at and self._countdown_delay != standby.standby_delay:
-            self._fire("idle_countdown_started", standby_at=standby.standby_at.isoformat())
-        elif self._countdown_delay is not None and standby.status in ("Active", "Disabled"):
+        # A restart can move the deadline without changing the selected delay.
+        deadline = standby.standby_at
+        if deadline is not None and deadline != self._countdown_deadline:
+            self._fire("idle_countdown_started", standby_at=deadline.isoformat())
+        elif (
+            self._countdown_deadline is not None
+            and deadline is None
+            and (standby.error or standby.status in ("Active", "Disabled"))
+        ):
             self._fire("idle_countdown_cancelled")
-        self._countdown_delay = standby.standby_delay if standby.standby_at else None
+        self._countdown_deadline = deadline
 
         # A deadline, write request or link loss is not a confirmed display change.
         level = self.manager.state.led_brightness
         if level is None or standby.pending is not None or standby.error:
             return
-        if standby.status == "Standby" and level == standby.standby_brightness:
+        if standby.status == "Standby" and level == standby.dim_level:
             if not self._dimmed:
                 self._dimmed = True
                 self._fire("idle_mode_triggered", brightness=level)
         elif self._dimmed and standby.status in ("Idle", "Active", "Disabled"):
             self._dimmed = False
             self._fire("display_woke", brightness=level)
+
+    def _update_session(self) -> None:
+        # While one output starts and the other stops, their last known OFF
+        # readings can come from different reports. Follow the session timer.
+        state = self.manager.state
+        if self.manager.activity.session_start is not None:
+            if self._session_active is False:
+                self._fire("session_started", heating=state.heat_state, air=state.pump_state)
+            self._session_active = True
+        elif state.heat_state is False and state.pump_state is False:
+            if self._session_active:
+                self._fire("outputs_off")
+                self._fire("session_ended", duration=self.manager.activity.last_duration)
+            self._session_active = False
 
     def _device_changes(self, old: VolcanoState, new: VolcanoState) -> None:
         for name, before, after in (
@@ -144,19 +192,6 @@ class VolcanoEvents:
         ):
             if before is not None and after != before:
                 self._fire(f"{name}_{'on' if after else 'off'}")
-
-        state = self.manager.state
-        if (
-            old.heat_state is False
-            and old.pump_state is False
-            and (state.heat_state or state.pump_state)
-        ):
-            self._fire("session_started", heating=state.heat_state, air=state.pump_state)
-        if (old.heat_state or old.pump_state) and (
-            state.heat_state is False and state.pump_state is False
-        ):
-            self._fire("outputs_off")
-            self._fire("session_ended", duration=self.manager.activity.last_duration)
 
         for trigger, before, after in (
             ("target_temperature_changed", old.target_temperature, new.target_temperature),
@@ -169,6 +204,7 @@ class VolcanoEvents:
 
         # Fire once per heating cycle or new setpoint. Lowering the setpoint
         # beneath the current reading does not count as heating through it.
+        state = self.manager.state
         target = new.target_temperature
         if old.target_temperature != target or old.heat_state != new.heat_state:
             self._reached = False
@@ -179,34 +215,55 @@ class VolcanoEvents:
         elif (
             not self._reached
             and target is not None
-            and old.current_temperature is not None
-            and state.current_temperature is not None
-            and old.current_temperature < target <= state.current_temperature
-        ):
-            self._crossing = object()
-        if (
-            self._crossing is not None
-            and not self._checking
-            and not self.manager.disconnecting
-            and target is not None
             and state.current_temperature is not None
             and state.current_temperature >= target
+            and (
+                # The first numeric reading can already meet a low target.
+                old.temperature_below_range
+                or (old.current_temperature is not None and old.current_temperature < target)
+            )
         ):
+            self._crossing = _Crossing(
+                self.manager.heater_cycle_revision,
+                self.manager.hass.loop.time() + CROSSING_TIMEOUT,
+            )
+
+    @callback
+    def temperature_sample(self, manager: "VolcanoBTManager", sampled: bool) -> None:
+        """Retry verification only on a fresh sample, even if the value is unchanged."""
+        if not sampled or manager is not self.manager or self._crossing is None:
+            return
+        target = manager.last_readings.target_temperature
+        temperature = manager.state.current_temperature
+        if (
+            manager.disconnecting
+            or target is None
+            or temperature is None
+            or temperature < target
+            or self._crossing.expired(manager)
+        ):
+            self._crossing = None
+            return
+        if not self._checking:
             self._checking = True
-            self.manager.hass.async_create_task(
+            manager.hass.async_create_task(
                 self._verify_crossing(self._crossing, target),
                 "Verify Volcano target",
                 eager_start=False,
             )
 
-    async def _verify_crossing(self, crossing: object, target: float) -> None:
+    async def _verify_crossing(self, crossing: _Crossing, target: float) -> None:
         try:
             confirmed = await self.manager.async_confirm_target(target)
         finally:
             self._checking = False
         if self._crossing is not crossing:
             return
-        if self.manager.state.heat_state is False or not self.manager.temperature_is_fresh:
+        if (
+            self.manager.state.heat_state is False
+            or not self.manager.temperature_is_fresh
+            or crossing.expired(self.manager)
+        ):
             self._crossing = None
         elif confirmed:
             self._crossing = None

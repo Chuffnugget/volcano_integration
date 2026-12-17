@@ -1,5 +1,6 @@
 """Device temperature triggers with thresholds chosen by each automation."""
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from homeassistant.core import CALLBACK_TYPE, Event, HassJob, HomeAssistant, callback
@@ -8,7 +9,7 @@ from homeassistant.helpers.trigger import TriggerActionType, TriggerInfo
 from homeassistant.helpers.typing import ConfigType
 
 from .const import DOMAIN, TEMP_POLL_INTERVAL
-from .events import EVENT_TYPE
+from .events import CROSSING_TIMEOUT, EVENT_TYPE
 
 if TYPE_CHECKING:
     from .bluetooth_coordinator import VolcanoBTManager
@@ -20,6 +21,13 @@ _SIGNAL = f"{DOMAIN}_temperature_"
 def publish_sample(manager: "VolcanoBTManager", entry_id: str, *, sampled: bool) -> None:
     """Keep automation subscriptions across reloads without polling for each rule."""
     async_dispatcher_send(manager.hass, _SIGNAL + entry_id, manager, sampled)
+
+
+@callback
+def subscribe_samples(
+    hass: HomeAssistant, entry_id: str, listener: Callable[["VolcanoBTManager", bool], None]
+) -> CALLBACK_TYPE:
+    return async_dispatcher_connect(hass, _SIGNAL + entry_id, listener)
 
 
 @callback
@@ -65,15 +73,19 @@ def attach_temperature_trigger(
         pending = False
         state = manager.state
         if (
-            not valid
-            or not manager.connected
+            not manager.connected
             or manager.disconnecting
-            or state.target_temperature != target
+            or manager.last_readings.target_temperature != target
             or not manager.temperature_is_fresh
-            or (stable and not state.heat_state)
+            or (stable and (not valid or not state.heat_state))
+            or (not stable and hass.loop.time() - since > CROSSING_TIMEOUT)
             or not matches(state.current_temperature, target)
         ):
             reset()
+            return
+        if not valid:
+            # A below-target crossing can outlive one busy setpoint read.
+            # Leave it armed for the next sample, never a setting change.
             return
         armed = False
         # Deliver the same template fields as an event trigger without broadcasting
@@ -102,28 +114,26 @@ def attach_temperature_trigger(
             target = None
             reset()
             return
+        # A missing setpoint still breaks a stability interval. For a crossing
+        # we can compare with the last known target, then verify it over BLE.
+        setpoint = state.target_temperature if stable else manager.last_readings.target_temperature
         if (
             manager.disconnecting
-            or state.target_temperature is None
+            or setpoint is None
             or state.current_temperature is None
             or (stable and not state.heat_state)
         ):
             reset()
             return
         now = hass.loop.time()
-        if target != state.target_temperature:
-            first = target is None
+        if target != setpoint:
             reset()
-            target = state.target_temperature
-            # Connecting publishes the initial reading before the link is ready.
-            # Use it as a baseline only, never as a crossing or elapsed time.
-            if first and not stable and not sampled:
+            target = setpoint
+            # Connecting and changing the target can both happen between samples.
+            # A fresh reading can arm the next drop, never trigger it on its own.
+            if not stable and not sampled and manager.temperature_is_fresh:
                 previous_sample = manager.temperature_read_at
-                armed = (
-                    previous_sample is not None
-                    and now - previous_sample <= 5 * TEMP_POLL_INTERVAL
-                    and not matches(state.current_temperature, target)
-                )
+                armed = not matches(state.current_temperature, target)
         if not sampled:
             return
         if previous_sample is not None and now - previous_sample > 5 * TEMP_POLL_INTERVAL:
@@ -133,9 +143,13 @@ def attach_temperature_trigger(
             armed = not stable
             previous_sample = now
             return
-        elif stable and since is None:
+        if since is None:
             since = now
-            armed = True
+            if stable:
+                armed = True
+        elif not stable and now - since > CROSSING_TIMEOUT:
+            reset()
+            return
         previous_sample = now
         if not armed or pending or (stable and now - since < config["duration"]):
             return
@@ -146,7 +160,7 @@ def attach_temperature_trigger(
 
     if manager := hass.data.get(DOMAIN, {}).get(entry_id):
         sample(manager, False)
-    unsubscribe = async_dispatcher_connect(hass, _SIGNAL + entry_id, sample)
+    unsubscribe = subscribe_samples(hass, entry_id, sample)
 
     @callback
     def remove() -> None:

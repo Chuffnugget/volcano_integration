@@ -8,7 +8,7 @@ from homeassistant.const import EVENT_HOMEASSISTANT_STOP, UnitOfTemperature
 from homeassistant.exceptions import ConfigEntryError, HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.setup import async_setup_component
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import MockConfigEntry, async_capture_events
 
 from custom_components.volcano_integration import async_setup_entry, async_unload_entry
 from custom_components.volcano_integration.const import (
@@ -22,6 +22,7 @@ from custom_components.volcano_integration.const import (
     UUID_PUMP_ON,
     UUID_TEMP,
 )
+from custom_components.volcano_integration.events import EVENT_TYPE
 
 from .conftest import connect_manager, drain
 
@@ -75,6 +76,7 @@ async def test_cancelled_setup_removes_runtime_and_stops_connection(hass, entry,
                 await task
             assert entry.entry_id not in hass.data[DOMAIN]
             assert managers[0]._run_task is None
+            assert not managers[0]._listeners
         finally:
             await managers[0].stop()
             hass.data[DOMAIN].pop(entry.entry_id, None)
@@ -398,6 +400,7 @@ async def test_read_only_characteristic_is_never_written(manager, peripheral):
 async def test_failed_setup_cleans_partial_entities_and_can_reload(hass, entry, ble, error):
     original_forward = hass.config_entries.async_forward_entry_setups
     attempts = []
+    events = async_capture_events(hass, EVENT_TYPE)
 
     async def partial_setup(*args):
         await original_forward(*args)
@@ -414,6 +417,7 @@ async def test_failed_setup_cleans_partial_entities_and_can_reload(hass, entry, 
         await hass.async_block_till_done()
     assert entry.entry_id not in hass.data[DOMAIN]
     [(original, listener_count)] = attempts
+    assert [e.data["type"] for e in events] == ["connected", "disconnected"]
     assert listener_count > 0
     assert not original._listeners
     assert original._run_task is None
@@ -423,8 +427,8 @@ async def test_failed_setup_cleans_partial_entities_and_can_reload(hass, entry, 
         try:
             reloaded = entry.runtime_data
             assert reloaded is not original
-            # Only a successful platform setup subscribes to automation events.
-            assert len(reloaded._listeners) == listener_count + 1
+            # The automation listener is present before platform setup on both attempts.
+            assert len(reloaded._listeners) == listener_count
             assert not original._listeners
         finally:
             await hass.config_entries.async_unload(entry.entry_id)

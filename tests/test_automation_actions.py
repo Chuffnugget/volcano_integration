@@ -27,7 +27,7 @@ from custom_components.volcano_integration.const import (
 )
 
 from .conftest import connect_manager, drain
-from .test_standby import report
+from .test_standby import expire_countdown, report
 
 
 @pytest.fixture
@@ -57,7 +57,7 @@ def test_wait_action_schemas():
         assert schema({})["timeout"] == timeout["default"] == default
         limits = timeout["selector"]["number"]
         assert (limits["min"], limits["max"]) == (1, 900)
-        for invalid in (0, 901):
+        for invalid in (0, 901, True, False):
             with pytest.raises(vol.Invalid):
                 schema({"timeout": invalid})
 
@@ -118,22 +118,45 @@ async def test_newer_display_change_wins_while_dim_waits_for_status(
     assert integration.state.led_brightness == (45 if newer == "manual" else 20)
 
 
-async def test_explicit_wake_with_immediate_standby(call, integration, peripheral):
+async def test_enter_standby_caps_the_level_without_overwriting_presets(
+    call, integration, peripheral
+):
     peripheral.values[UUID_PUMP_NOTIFICATIONS] = bytes(2)
     await connect_manager(integration)
     standby = integration.standby
-    standby.configure(enabled=True, standby_delay=0)
+    standby.configure(enabled=True, active_brightness=5, standby_brightness=40)
     await drain()
+    await call("enter_standby")
+    assert standby.status == "Standby"
+    assert integration.state.led_brightness == 5
+    standby.configure(standby_brightness=60)
+    await drain()
+    assert integration.state.led_brightness == 5
+    assert standby.standby_brightness == 60
+    await call("wake_display")
+    standby.configure(active_brightness=80)
+    await drain()
+    await call("enter_standby")
+    assert integration.state.led_brightness == 60
+    await call("wake_display")
+    assert integration.state.led_brightness == 80
+
+
+async def test_explicit_wake_restarts_short_countdown(hass, call, integration, peripheral):
+    peripheral.values[UUID_PUMP_NOTIFICATIONS] = bytes(2)
+    await connect_manager(integration)
+    standby = integration.standby
+    standby.configure(enabled=True, standby_delay=10)
+    await expire_countdown(hass, standby)
     assert integration.state.led_brightness == 10
     await call("wake_display")
     assert integration.state.led_brightness == 20
-    assert standby.standby_at is None
+    assert standby.standby_at is not None
     assert standby.status == "Idle"
-    with pytest.raises(HomeAssistantError, match="above zero"):
-        await call("restart_standby_countdown")
     report(peripheral, HEATER_ENABLED_MASK)
+    assert standby.standby_at is None
     report(peripheral, 0)
-    await drain()
+    await expire_countdown(hass, standby)
     assert standby.status == "Standby"
 
 

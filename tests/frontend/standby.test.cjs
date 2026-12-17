@@ -11,7 +11,7 @@ for (const input of ["Home", "click"]) {
       demo.update("connection", "DISCONNECTED");
       demo.update("active_brightness", "unknown");
     });
-    const active = slider(page, "Active brightness");
+    const active = slider(page, "Normal display brightness");
     if (input === "Home") await active.press("Home");
     else await active.click({ position: { x: 1, y: 10 } });
     assert.equal(await active.getAttribute("aria-valuetext"), "0%");
@@ -62,14 +62,79 @@ test("a failed timer save reports the error while still saving a local preferenc
       ? new Promise((_, reject) => { demo.rejectTimer = reject; }) : call(...args);
   });
   await page.locator("volcano-hybrid-card #shutoff").fill("90");
-  await button("standby_delay-increase").click();
+  await button("standby_delay-decrease").click();
   await page.evaluate(() => {
     demo.update("connection", "DISCONNECTED");
     demo.rejectTimer(new Error("Auto shutoff failed"));
   });
-  assert.equal(await slider(page, "Standby delay").inputValue(), "6");
+  assert.equal(await slider(page, "Standby delay").inputValue(), "299");
+  assert.equal(await page.locator(".standby_delay-value").textContent(), "4 min 59 s");
   assert.match(await page.locator(".status").textContent(), /Auto shutoff failed/);
 });
+
+for (const scenario of ["unchanged", "edited elsewhere", "renamed", "device command"]) {
+  test(`timer confirmation timeout preserves only a current standby edit: ${scenario}`, async ({
+    page, button, enableExtras,
+  }) => {
+    await enableExtras(standby);
+    await page.clock.install();
+    await page.evaluate(() => { demo.confirm = false; });
+    await page.locator("volcano-hybrid-card #shutoff").fill("90");
+    await button(scenario === "device command" ? "vibration-toggle" : "standby_delay-decrease").click();
+    await page.evaluate(() => { demo.confirm = true; });
+    if (scenario === "edited elsewhere") await page.evaluate(() => demo.update("standby_delay", "45"));
+    if (scenario === "renamed") {
+      await page.evaluate(() => {
+        const old = demo.ids.standby_delay;
+        demo.registry.find(entry => entry.entity_id === old).entity_id = "number.new_delay";
+        demo.hass.states["number.new_delay"] = demo.hass.states[old];
+        delete demo.hass.states[old];
+        demo.registryChanged();
+      });
+      await page.waitForFunction(() => !demo.card._loading);
+    }
+    await page.clock.runFor(5100);
+    const expected = [{ entity_id: "number.renamed_shutoff", value: 90 }];
+    if (scenario === "unchanged") expected.push({ entity_id: "number.renamed_standby_delay", value: 299 });
+    assert.deepEqual(await page.evaluate(() => demo.calls.map(c => c.data)), expected);
+    assert.match(await page.locator(".status").textContent(), /No status confirmation/);
+  });
+}
+
+for (const refresh of ["unrelated", "new owner", "unknown state", "failed"]) {
+  test(`a standby edit waits for registry refresh after a timer timeout: ${refresh}`, async ({
+    page, button, enableExtras,
+  }) => {
+    await enableExtras(standby);
+    await page.clock.install();
+    await page.evaluate(() => { demo.confirm = false; });
+    await page.locator("#shutoff").fill("90");
+    await button("standby_delay-decrease").click();
+    await page.evaluate(refresh => {
+      demo.confirm = true;
+      demo.hass.callWS = () => new Promise((resolve, reject) => {
+        demo.finishRefresh = () => refresh === "failed" ? reject(new Error("Registry unavailable")) : resolve(demo.registry);
+      });
+      if (refresh === "new owner") {
+        demo.registry.find(entry => entry.entity_id === demo.ids.standby_delay).device_id = "volcano-two";
+      }
+      demo.registryChanged();
+      if (refresh === "unknown state") demo.update("standby_delay", "unknown");
+    }, refresh);
+    await page.clock.runFor(5100);
+    assert.equal(await page.evaluate(() => demo.calls.length), 1);
+    await page.evaluate(() => demo.finishRefresh());
+    await page.waitForFunction(() => !demo.card._loading);
+    if (refresh === "failed") {
+      await page.evaluate(() => { demo.hass.callWS = async () => demo.registry; demo.registryChanged(); });
+      await page.waitForFunction(() => !demo.card._loading);
+    }
+    const expected = [{ entity_id: "number.renamed_shutoff", value: 90 }];
+    if (refresh === "unrelated") expected.push({ entity_id: "number.renamed_standby_delay", value: 299 });
+    assert.deepEqual(await page.evaluate(() => demo.calls.map(c => c.data)), expected);
+    assert.match(await page.locator(".status").textContent(), /No status confirmation/);
+  });
+}
 
 test("showing Auto Standby in the editor leaves auto shutoff and the device alone", async ({
   page, openEditor,
@@ -95,37 +160,39 @@ test("standby settings use their own entities while Bluetooth is offline", async
   await enableExtras(standby);
   await page.evaluate(() => demo.update("connection", "DISCONNECTED"));
   await switchToSecondDevice();
-  assert.ok(await slider(page, "Display brightness").isDisabled());
+  assert.ok(await slider(page, "Current display brightness").isDisabled());
   assert.ok(await page.locator("volcano-hybrid-card #shutoff").isDisabled());
   await button("standby-toggle").click();
   assert.equal(await button("standby-toggle").getAttribute("aria-checked"), "true");
   assert.match(await page.locator(".standby-state").textContent(), /disconnected/);
   await button("active_brightness-increase").click();
-  await slider(page, "Standby brightness").press("Home");
+  await slider(page, "Dimmed display brightness").press("Home");
   await slider(page, "Standby delay").press("Home");
   assert.equal(await button("standby_brightness-decrease").isDisabled(), true);
-  assert.equal(await slider(page, "Standby delay").getAttribute("aria-valuetext"), "Immediate");
+  assert.ok(await button("standby_delay-decrease").isDisabled());
+  assert.equal(await slider(page, "Standby delay").getAttribute("aria-valuetext"), "10 s");
   await button("standby-toggle").click();
   assert.deepEqual(await page.evaluate(() => demo.calls), [
     { domain: "switch", service: "turn_on", data: { entity_id: "switch.renamed_auto_standby_2" } },
     { domain: "number", service: "set_value", data: { entity_id: "number.renamed_active_brightness_2", value: 81 } },
     { domain: "number", service: "set_value", data: { entity_id: "number.renamed_standby_brightness_2", value: 0 } },
-    { domain: "number", service: "set_value", data: { entity_id: "number.renamed_standby_delay_2", value: 0 } },
+    { domain: "number", service: "set_value", data: { entity_id: "number.renamed_standby_delay_2", value: 10 } },
     { domain: "switch", service: "turn_off", data: { entity_id: "switch.renamed_auto_standby_2" } },
   ]);
 });
 
-test("standby delay stays in minutes when HA displays auto shutoff in hours", async ({
+test("standby delay uses whole seconds when HA displays auto shutoff in hours", async ({
   page, button, enableExtras,
 }) => {
   await enableExtras(standby);
   await page.evaluate(() => {
+    demo.update("standby_delay", "59");
     demo.update("shutoff", "2", { unit_of_measurement: "h", native_value: 120,
       native_min_value: 30, native_max_value: 360, native_step: 1, native_unit_of_measurement: "min" });
     demo.pauseServices = ["set_value"];
   });
   const shutoff = page.locator("volcano-hybrid-card #shutoff");
-  await shutoff.fill("3");
+  await shutoff.fill("180");
   await button("standby_delay-increase").click();
   assert.deepEqual(await page.evaluate(() => demo.calls.map(call => call.data)), [
     { entity_id: "number.renamed_shutoff", value: 3 },
@@ -135,26 +202,32 @@ test("standby delay stays in minutes when HA displays auto shutoff in hours", as
     demo.update("shutoff", "3", { native_value: 180 });
     demo.resumeServices.set_value();
   });
-  await slider(page, "Standby delay").press("End");
+  const delay = slider(page, "Standby delay");
+  assert.equal(await delay.getAttribute("aria-valuetext"), "1 min");
+  await delay.press("ArrowRight");
+  assert.equal(await delay.getAttribute("aria-valuetext"), "1 min 1 s");
+  await delay.press("End");
+  assert.equal(await delay.getAttribute("aria-valuetext"), "5 min");
   assert.deepEqual(await page.evaluate(() => demo.calls.slice(1).map(call => call.data)), [
-    { entity_id: "number.renamed_standby_delay", value: 6 },
     { entity_id: "number.renamed_standby_delay", value: 60 },
+    { entity_id: "number.renamed_standby_delay", value: 61 },
+    { entity_id: "number.renamed_standby_delay", value: 300 },
   ]);
   assert.ok(await button("standby_delay-increase").isDisabled());
-  assert.equal(await shutoff.inputValue(), "3");
+  assert.equal(await shutoff.inputValue(), "180");
 });
 
 test("standby drag previews survive HA updates but never target a different device", async ({
   page, enableExtras, switchToSecondDevice,
 }) => {
   await enableExtras(standby);
-  const idle = slider(page, "Standby brightness");
+  const idle = slider(page, "Dimmed display brightness");
   const box = await idle.boundingBox();
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
   await page.mouse.down();
   await page.evaluate(() => demo.update("current", "179"));
-  assert.equal(await idle.inputValue(), "50");
-  assert.equal(await page.locator(".standby_brightness-value").textContent(), "50%");
+  assert.equal(await idle.inputValue(), "40");
+  assert.equal(await page.locator(".standby_brightness-value").textContent(), "40%");
   await switchToSecondDevice();
   await page.mouse.move(box.x + box.width / 4, box.y + box.height / 2);
   await page.mouse.up();
@@ -162,7 +235,49 @@ test("standby drag previews survive HA updates but never target a different devi
   assert.deepEqual(await page.evaluate(() => demo.calls), []);
 });
 
-test("active brightness can be chosen before the first reading and waits for HA confirmation", async ({
+test("the card explains the brightness and power changes when Auto Standby is on", async ({
+  page, enableExtras, button,
+}) => {
+  await enableExtras(standby);
+  const note = page.locator("#brightness-note");
+  assert.ok(await note.isHidden());
+  await button("standby-toggle").click();
+  assert.ok(await note.isVisible());
+  assert.match(await note.textContent(), /normal brightness/);
+  assert.match(await button("power").getAttribute("aria-label"), /dim the display/);
+  await button("standby-toggle").click();
+  assert.ok(await note.isHidden());
+  assert.doesNotMatch(await button("power").getAttribute("aria-label"), /dim the display/);
+});
+
+test("lowering the normal level caps the dimmed slider and discards a stale edit", async ({
+  page, enableExtras, button,
+}) => {
+  await enableExtras(standby);
+  const dim = slider(page, "Dimmed display brightness");
+  assert.equal(await dim.getAttribute("max"), "80");
+  await dim.evaluate(input => { input.value = "70"; input.dispatchEvent(new Event("input")); });
+  await page.evaluate(() => demo.update("active_brightness", "5"));
+  await dim.dispatchEvent("change");
+  assert.equal(await dim.inputValue(), "5");
+  assert.ok(await button("standby_brightness-increase").isDisabled());
+  await page.evaluate(() => demo.update("standby_brightness", "0", { max: 0 }));
+  assert.equal(await dim.getAttribute("aria-valuetext"), "0%");
+  assert.ok(await dim.isDisabled());
+  assert.ok(await button("standby_brightness-decrease").isDisabled());
+  assert.equal(await dim.evaluate(el => el.style.getPropertyValue("--brightness-position")), "0%");
+  assert.deepEqual(await page.evaluate(() => demo.calls), []);
+  await page.evaluate(() => {
+    demo.update("active_brightness", "unknown");
+    demo.update("standby_brightness", "0", { max: 20 });
+  });
+  await dim.press("End");
+  assert.deepEqual(await page.evaluate(() => demo.calls.map(c => c.data)), [
+    { entity_id: "number.renamed_standby_brightness", value: 20 },
+  ]);
+});
+
+test("normal brightness can be chosen before the first reading and waits for HA confirmation", async ({
   page, button, enableExtras,
 }) => {
   await enableExtras(standby);
@@ -171,7 +286,7 @@ test("active brightness can be chosen before the first reading and waits for HA 
     demo.update("connection", "DISCONNECTED");
     demo.update("active_brightness", "unknown");
   });
-  const active = slider(page, "Active brightness");
+  const active = slider(page, "Normal display brightness");
   assert.equal(await active.getAttribute("aria-valuetext"), "Not set");
   await active.press("End");
   assert.ok(await button("standby-toggle").isDisabled());

@@ -31,7 +31,7 @@ export function setup(card, options = {}) {
       [ids.auto_standby]: { state: "off", attributes: {} },
       [ids.active_brightness]: { state: "80", attributes: { min: 0, max: 100, step: 1, unit_of_measurement: "%" } },
       [ids.standby_brightness]: { state: "10", attributes: { min: 0, max: 100, step: 1, unit_of_measurement: "%" } },
-      [ids.standby_delay]: { state: "5", attributes: { min: 0, max: 60, step: 1, unit_of_measurement: "min" } },
+      [ids.standby_delay]: { state: "300", attributes: { min: 10, max: 300, step: 1, unit_of_measurement: "s" } },
       [ids.standby_status]: { state: "Disabled", attributes: {} },
     },
     config: { unit_system: { temperature: "°C" } },

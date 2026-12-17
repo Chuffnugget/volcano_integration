@@ -13,7 +13,8 @@ from custom_components.volcano_integration.const import (
     UUID_PUMP_OFF,
 )
 
-from .conftest import connect_manager, drain
+from .conftest import connect_manager
+from .test_standby import expire_countdown
 
 
 @pytest.mark.parametrize("action", ["stop_all", "disconnect"])
@@ -21,8 +22,8 @@ from .conftest import connect_manager, drain
 async def test_stalled_display_wake_yields_to_off(hass, integration, peripheral, action, accepted):
     peripheral.values[UUID_PUMP_NOTIFICATIONS] = bytes(2)
     await connect_manager(integration)
-    integration.standby.configure(enabled=True, standby_delay=0)
-    await drain()
+    integration.standby.configure(enabled=True)
+    await expire_countdown(hass, integration.standby)
     assert integration.standby.status == "Standby"
     started = asyncio.Event()
     cancelled = asyncio.Event()

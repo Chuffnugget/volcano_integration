@@ -1,6 +1,23 @@
 const assert = require("node:assert/strict");
 const { test } = require("./helpers.cjs");
 
+for (const key of ["Space", "Enter"]) {
+  test(`holding ${key} across a unit change needs a fresh temperature press`, async ({ page, button }) => {
+    const increase = button("increase");
+    await increase.focus();
+    await page.keyboard.down(key);
+    const before = key === "Enter" ? 1 : 0;
+    assert.equal(await page.evaluate(() => demo.calls.length), before);
+    await page.evaluate(() => demo.setDeviceUnit("F"));
+    await page.keyboard.down(key);
+    await page.keyboard.up(key);
+    assert.equal(await page.evaluate(() => demo.calls.length), before);
+    await increase.press(key);
+    assert.equal(await page.evaluate(() => demo.calls.length), before + 1);
+    assert.equal(await page.evaluate(() => demo.calls.at(-1).data.value), before ? 181.6667 : 180.5556);
+  });
+}
+
 test("both temperature buttons use the resolved number and honour the bounds", async ({ page, button }) => {
   await button("increase").click();
   await button("decrease").click();
@@ -12,6 +29,25 @@ test("both temperature buttons use the resolved number and honour the bounds", a
   assert.equal(await button("increase").isDisabled(), true);
   await page.evaluate(() => demo.update("target", "40"));
   assert.equal(await button("decrease").isDisabled(), true);
+});
+
+test("the current sensor can supply the Celsius fallback without a usable target", async ({
+  page, button, stateText,
+}) => {
+  await page.evaluate(() => {
+    demo.setDeviceUnit(null);
+    demo.hass.states[demo.ids.target] = { state: "unavailable", attributes: {} };
+    demo.update("current", "347", { unit_of_measurement: "°F", temperature_unit_fallback: "C" });
+  });
+  assert.match(await stateText(), /Current temperature: 175. Target temperature: unavailable degrees Celsius/);
+  assert.equal(await button("increase").isDisabled(), true);
+  await page.evaluate(() => {
+    demo.registry.find(entry => entry.entity_id === demo.ids.target).disabled_by = "user";
+    demo.registryChanged();
+  });
+  await page.waitForFunction(() => !demo.card._loading);
+  assert.match(await stateText(), /Current temperature: 175/);
+  assert.equal(await button("target-edit").isDisabled(), true);
 });
 
 test("device Fahrenheit moves one displayed degree on every press", async ({ page, button, stateText }) => {
@@ -154,6 +190,50 @@ test("target changes stay adjustable while feedback waits for the device", async
   await page.evaluate(() => demo.update("target", "181"));
   await page.waitForFunction(() => !demo.card._targetRequest);
   assert.equal(await button("heat").isDisabled(), false);
+  assert.equal(await page.locator("volcano-hybrid-card .status").textContent(), "");
+});
+
+for (const [unit, action, readback, displayed, writes] of [
+  ["C", "increase", "181", "175", [181, 176]],
+  ["F", "decrease", "179.4", "347", [179.4444, 174.4444]],
+]) {
+  test(`after early confirmation the next °${unit} tap uses the latest target`, async ({ page, button }) => {
+    await page.clock.install();
+    await page.evaluate(unit => {
+      demo.setDeviceUnit(unit);
+      demo.pauseServices = ["set_value"];
+      demo.confirm = false;
+    }, unit);
+    await button(action).click();
+    await page.evaluate(readback => {
+      // HA reports the write, then a panel edit, before returning the service call.
+      demo.update("target", readback);
+      demo.update("target", "175");
+      demo.pauseServices = [];
+      demo.resumeServices.set_value();
+    }, readback);
+    const target = await page.locator("volcano-hybrid-card g.target").getAttribute("data-value");
+    await page.evaluate(() => { demo.confirm = true; });
+    await button(action).click();
+    assert.deepEqual(await page.evaluate(() => demo.calls.map(call => call.data.value)), writes);
+    assert.equal(target, displayed);
+    await page.clock.runFor(5100);
+    assert.equal(await page.locator("volcano-hybrid-card .status").textContent(), "");
+  });
+}
+
+test("early confirmation of the first tap preserves a queued temperature change", async ({ page, button }) => {
+  await page.evaluate(() => { demo.pauseServices = ["set_value"]; demo.confirm = false; });
+  await button("increase").click();
+  await button("increase").click();
+  await page.evaluate(() => {
+    demo.update("target", "181");
+    demo.update("target", "175");
+  });
+  assert.equal(await page.evaluate(() => demo.calls.length), 1);
+  await page.evaluate(() => { demo.pauseServices = []; demo.resumeServices.set_value(); });
+  assert.deepEqual(await page.evaluate(() => demo.calls.map(call => call.data.value)), [181, 182]);
+  await page.evaluate(() => demo.update("target", "182"));
   assert.equal(await page.locator("volcano-hybrid-card .status").textContent(), "");
 });
 

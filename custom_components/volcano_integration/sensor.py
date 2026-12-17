@@ -1,5 +1,6 @@
 """Volcano readings and connection status."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from math import ceil
@@ -14,7 +15,7 @@ from homeassistant.components.sensor import (
 from homeassistant.const import SIGNAL_STRENGTH_DECIBELS_MILLIWATT, UnitOfTemperature, UnitOfTime
 from homeassistant.core import callback
 from homeassistant.helpers.entity import EntityCategory
-from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.event import async_track_point_in_utc_time, async_track_time_interval
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.util import dt as dt_util
 
@@ -185,11 +186,16 @@ class HistorySensor(VolcanoEntity, SensorEntity, RestoreEntity):
 
 
 class DurationSensor(VolcanoEntity, SensorEntity):
-    """Refresh elapsed time even when the device reports identical temperatures."""
+    """Report time in seconds without polling the Volcano."""
 
     _attr_has_entity_name = True
     _attr_device_class = SensorDeviceClass.DURATION
     _attr_native_unit_of_measurement = UnitOfTime.SECONDS
+
+
+class SessionDuration(DurationSensor):
+    _attr_name = "Session duration"
+    _attr_icon = "mdi:timer-outline"
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
@@ -197,15 +203,8 @@ class DurationSensor(VolcanoEntity, SensorEntity):
 
     @callback
     def _tick(self, now: datetime) -> None:
-        if self.available and (
-            self.manager.activity.session_start or self.manager.standby.standby_at
-        ):
+        if self.available and self.manager.activity.session_start:
             self.async_write_ha_state()
-
-
-class SessionDuration(DurationSensor):
-    _attr_name = "Session duration"
-    _attr_icon = "mdi:timer-outline"
 
     @property
     def native_value(self) -> int | None:
@@ -221,6 +220,44 @@ class SessionDuration(DurationSensor):
 class StandbyRemaining(DurationSensor):
     _attr_name = "Standby remaining"
     _attr_icon = "mdi:timer-sand"
+    _deadline: datetime | None = None
+    _cancel: Callable[[], None] | None = None
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(self._cancel_tick)
+        self._schedule_tick()
+
+    @callback
+    def _handle_update(self) -> None:
+        if self.manager.standby.standby_at != self._deadline:
+            self._cancel_tick()
+            self._schedule_tick()
+        super()._handle_update()
+
+    @callback
+    def _cancel_tick(self) -> None:
+        if self._cancel:
+            self._cancel()
+            self._cancel = None
+
+    def _schedule_tick(self) -> None:
+        self._deadline = self.manager.standby.standby_at
+        remaining = self.native_value
+        if self._deadline is None or remaining is None or remaining <= 1:
+            # The standby controller publishes expiry after checking the display.
+            return
+        # Align to the deadline so late callbacks never shift the final 30 seconds.
+        following = max(30, remaining - 5) if remaining > 30 else remaining - 1
+        self._cancel = async_track_point_in_utc_time(
+            self.hass, self._tick, self._deadline - timedelta(seconds=following)
+        )
+
+    @callback
+    def _tick(self, now: datetime) -> None:
+        self._cancel = None
+        self._schedule_tick()
+        self.async_write_ha_state()
 
     @property
     def native_value(self) -> int | None:
