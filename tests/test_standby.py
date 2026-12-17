@@ -115,6 +115,33 @@ async def test_target_change_wakes_display_and_restarts_delay(hass, manager, per
     assert manager.state.target_temperature == 181
 
 
+@pytest.mark.parametrize("source", ["write_only", "invalid_read", "first_poll", "refused"])
+async def test_first_target_while_dimmed(hass, manager, peripheral, source):
+    if source == "write_only":
+        peripheral.properties[UUID_HEATER_SETPOINT] = ["write"]
+    else:
+        peripheral.values[UUID_HEATER_SETPOINT] = b""
+    await dim_display(hass, manager, peripheral)
+    assert manager.state.target_temperature is None
+
+    if source == "first_poll":
+        peripheral.values[UUID_HEATER_SETPOINT] = (1900).to_bytes(2, "little")
+        await manager._read_setpoint()
+    elif source == "refused":
+        peripheral.refused_writes.add(UUID_HEATER_SETPOINT)
+        with pytest.raises(HomeAssistantError):
+            await manager.set_heater_temperature(190)
+    else:
+        await manager.set_heater_temperature(190)
+    await drain()
+
+    wake = source in ("write_only", "invalid_read")
+    assert manager.state.target_temperature == (None if source == "refused" else 190)
+    assert manager.standby.status == ("Idle" if wake else "Standby")
+    assert (manager.standby.standby_at is not None) == wake
+    assert manager.state.led_brightness == (20 if wake else 0)
+
+
 @pytest.mark.parametrize("target", [170, 178])
 async def test_panel_target_after_missed_poll(hass, manager, peripheral, target):
     await dim_display(hass, manager, peripheral)
@@ -155,6 +182,52 @@ async def test_brightness_after_missed_read(hass, manager, peripheral, source):
     report(peripheral, HEATER_ENABLED_MASK)
     await drain()
     assert int.from_bytes(peripheral.values[UUID_LED_BRIGHTNESS], "little") == expected
+
+
+@pytest.mark.parametrize("activity", ["heat", "target", "delay"])
+@pytest.mark.parametrize("misses", [1, 2])
+async def test_missed_poll_while_awake_preserves_panel_edit(manager, peripheral, activity, misses):
+    peripheral.values[UUID_PUMP_NOTIFICATIONS] = bytes(2)
+    await connect_manager(manager)
+    manager.standby.configure(enabled=True)
+    fail_brightness_reads(peripheral, count=misses)
+    peripheral.values[UUID_LED_BRIGHTNESS] = (65).to_bytes(2, "little")
+    await manager._read_fields(SETTINGS_READS)
+    assert manager.state.led_brightness is None
+
+    if activity == "heat":
+        report(peripheral, HEATER_ENABLED_MASK)
+    elif activity == "target":
+        await manager.set_heater_temperature(193)
+    else:
+        manager.standby.configure(standby_delay=11)
+    await drain()
+    await manager._read_fields(SETTINGS_READS)
+    await drain()
+    assert all(uuid != UUID_LED_BRIGHTNESS for uuid, _ in writes(peripheral))
+    assert manager.state.led_brightness == manager.standby.active_brightness == 65
+    assert manager.standby.status == ("Active" if activity == "heat" else "Idle")
+
+
+@pytest.mark.parametrize("panel", [0, 55])
+async def test_conflicting_manual_brightness_reply(hass, manager, peripheral, panel):
+    await dim_display(hass, manager, peripheral)
+
+    async def override(characteristic, data, **kwargs):
+        peripheral.values[UUID_LED_BRIGHTNESS] = panel.to_bytes(2, "little")
+
+    peripheral.write_gatt_char.side_effect = override
+    with pytest.raises(HomeAssistantError, match="did not confirm"):
+        await manager.set_led_brightness(70)
+    peripheral.write_gatt_char.side_effect = peripheral.write
+    await manager._read_fields(SETTINGS_READS)
+    await drain()
+    # A refused write that left our dim intact must not become the normal level.
+    assert manager.standby.status == ("Idle" if panel else "Standby")
+    assert manager.standby.active_brightness == (panel or 20)
+    report(peripheral, HEATER_ENABLED_MASK)
+    await drain()
+    assert manager.state.led_brightness == (panel or 20)
 
 
 @pytest.mark.parametrize(

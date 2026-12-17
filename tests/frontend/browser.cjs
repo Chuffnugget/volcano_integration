@@ -17,8 +17,8 @@ async function startPreview() {
   }
 
   return {
-    async newCard() {
-      const page = await browser.newPage({ viewport: { width: 820, height: 850 } });
+    async newCard({ deviceScaleFactor = 1 } = {}) {
+      const page = await browser.newPage({ viewport: { width: 820, height: 850 }, deviceScaleFactor });
       try {
         await page.goto(url);
         await page.waitForFunction(() => window.demo && !demo.card.shadowRoot.querySelector("button.heat").disabled);
@@ -132,4 +132,15 @@ function controls(page) {
   };
 }
 
-module.exports = { startPreview };
+async function mountMini(page, options = {}) {
+  await page.evaluate(async config => {
+    const { setup } = await import("/fixture.js");
+    const card = document.createElement("volcano-mini-card");
+    demo.card.replaceWith(card);
+    window.demo = setup(card, { type: "custom:volcano-mini-card", ...config });
+  }, options);
+  await page.waitForFunction(() => !demo.card._loading);
+  return page.locator("volcano-mini-card");
+}
+
+module.exports = { startPreview, mountMini };

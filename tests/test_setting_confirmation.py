@@ -189,26 +189,32 @@ async def test_cancelled_setpoint_readback_invalidates_the_old_wait(manager, per
         await asyncio.gather(waiter, change, return_exceptions=True)
 
 
-@pytest.mark.parametrize("properties", [None, ["write"]])
-async def test_setpoint_lost_during_write_cannot_use_acknowledgement(
-    manager, peripheral, properties
+@pytest.mark.parametrize("uuid,setter,field,requested,previous", SETTINGS)
+@pytest.mark.parametrize(
+    "initial,remaining",
+    [(["read", "write"], None), (["read", "write"], ["write"]), (["write"], None)],
+)
+async def test_setting_lost_during_write_cannot_use_acknowledgement(
+    manager, peripheral, uuid, setter, field, requested, previous, initial, remaining
 ):
+    peripheral.properties[uuid] = initial
     await connect_manager(manager)
+    assert getattr(manager.state, field) == (previous if "read" in initial else None)
 
     async def write(characteristic, data, **kwargs):
         await peripheral.write(characteristic, data, **kwargs)
-        peripheral.properties[UUID_HEATER_SETPOINT] = properties
+        peripheral.properties[uuid] = remaining
 
     peripheral.write_gatt_char.side_effect = write
     with pytest.raises(HomeAssistantError, match="could not confirm"):
-        await manager.set_heater_temperature(190)
-    assert manager.connected and manager.state.target_temperature is None
+        await getattr(manager, setter)(requested)
+    assert manager.connected and getattr(manager.state, field) is None
     await manager.stop()
-    peripheral.properties[UUID_HEATER_SETPOINT] = ["write"]
+    peripheral.properties[uuid] = ["write"]
     await connect_manager(manager)
     peripheral.write_gatt_char.side_effect = peripheral.write
-    await manager.set_heater_temperature(200)
-    assert manager.state.target_temperature == 200
+    await getattr(manager, setter)(requested)
+    assert getattr(manager.state, field) == requested
 
 
 async def test_unreadable_acknowledged_target_still_waits_for_fresh_temperature(

@@ -1,6 +1,6 @@
 const { mkdir } = require("node:fs/promises");
 const { join } = require("node:path");
-const { startPreview } = require("../tests/frontend/browser.cjs");
+const { startPreview, mountMini } = require("../tests/frontend/browser.cjs");
 
 const output = process.argv[2] || process.env.SCREENSHOT_DIR || "dist/screenshots";
 const phone = { width: 360, height: 1050 };
@@ -16,6 +16,22 @@ async function panel({ page, button }) {
   await page.setViewportSize(phone);
   await button("heat").click();
   await capture(page, "panel-phone");
+}
+
+async function mini({ page }) {
+  await mountMini(page);
+  await page.evaluate(() => {
+    demo.update("heat", "ON");
+    demo.update("current", "182");
+    demo.update("target", "190");
+  });
+  await page.addStyleTag({ content: "body { background: transparent }" });
+  await page.locator("volcano-mini-card").screenshot({
+    path: join(output, "volcano-mini-card.png"), omitBackground: true,
+  });
+  await page.setViewportSize(phone);
+  await page.evaluate(() => demo.setDeviceUnit("F"));
+  await capture(page, "mini-phone", "volcano-mini-card");
 }
 
 async function pending({ page, holdButton }) {
@@ -74,8 +90,8 @@ async function main() {
   await mkdir(output, { recursive: true });
   const preview = await startPreview();
   try {
-    for (const scene of [panel, pending, extras, scripts, presets]) {
-      const card = await preview.newCard();
+    for (const scene of [panel, mini, pending, extras, scripts, presets]) {
+      const card = await preview.newCard({ deviceScaleFactor: scene === mini ? 2 : 1 });
       try {
         await scene(card);
       } finally {

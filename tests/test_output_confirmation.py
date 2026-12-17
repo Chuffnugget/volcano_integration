@@ -26,11 +26,14 @@ from custom_components.volcano_integration.const import (
 from custom_components.volcano_integration.events import EVENT_TYPE
 
 from .conftest import connect_manager, drain
+from .test_standby import report as report_status
+from .test_standby_entities import entity_id
 
 
-def stall_first_status_read(peripheral, command):
-    """Let the ON command reach the device, then stall its first status read."""
+def stall_first_status_read(peripheral, command, release=None):
+    """Let the command reach the device, then stall its first status read."""
     started = asyncio.Event()
+    release = release or asyncio.Event()
 
     async def read(uuid):
         if (
@@ -39,7 +42,7 @@ def stall_first_status_read(peripheral, command):
             and not started.is_set()
         ):
             started.set()
-            await asyncio.Event().wait()
+            await release.wait()
         return await peripheral.read(uuid)
 
     peripheral.read_gatt_char.side_effect = read
@@ -307,6 +310,70 @@ async def test_off_interrupts_stalled_settings_poll(
             peripheral.disconnect.assert_not_awaited()
 
 
+@pytest.mark.parametrize("via_button", [False, True])
+@pytest.mark.parametrize("initial", [HEATER_ENABLED_MASK, PUMP_ENABLED_MASK])
+@pytest.mark.parametrize(
+    "service,mask", [("heat_on", HEATER_ENABLED_MASK), ("pump_on", PUMP_ENABLED_MASK)]
+)
+async def test_panel_off_supersedes_only_its_own_queued_start(
+    hass, integration, peripheral, via_button, initial, service, mask
+):
+    peripheral.values[UUID_PUMP_NOTIFICATIONS] = initial.to_bytes(2, "little")
+    await connect_manager(integration)
+    if via_button:
+        button = entity_id(hass, integration, "button", f"{service}_button")
+        call = hass.services.async_call("button", "press", {"entity_id": button}, blocking=True)
+    else:
+        call = hass.services.async_call(DOMAIN, service, {}, blocking=True)
+
+    # The panel notification arrives while another command holds the Bluetooth lock.
+    async with integration._io_lock:
+        start = asyncio.create_task(call)
+        await drain()
+        assert not start.done()
+        report_status(peripheral, 0)
+
+    if initial == mask:
+        with pytest.raises(HomeAssistantError):
+            await start
+        peripheral.write_gatt_char.assert_not_awaited()
+    else:
+        # The same report repeats the idle bit for the other output.
+        await start
+        assert peripheral.values[UUID_PUMP_NOTIFICATIONS] == mask.to_bytes(2, "little")
+
+
+@pytest.mark.parametrize(
+    "service,on,off,mask",
+    [
+        ("heat_on", UUID_HEAT_ON, UUID_HEAT_OFF, HEATER_ENABLED_MASK),
+        ("pump_on", UUID_PUMP_ON, UUID_PUMP_OFF, PUMP_ENABLED_MASK),
+    ],
+)
+async def test_panel_off_supersedes_repeat_during_first_start_confirmation(
+    hass, integration, peripheral, monkeypatch, service, on, off, mask
+):
+    monkeypatch.setattr(bt, "IO_TIMEOUT", 0.25)
+    peripheral.values[UUID_PUMP_NOTIFICATIONS] = bytes(2)
+    await connect_manager(integration)
+    release = asyncio.Event()
+    reading = stall_first_status_read(peripheral, on, release)
+    first = asyncio.create_task(hass.services.async_call(DOMAIN, service, {}, blocking=True))
+    await asyncio.wait_for(reading.wait(), 1)
+    report_status(peripheral, mask)
+    repeat = asyncio.create_task(hass.services.async_call(DOMAIN, service, {}, blocking=True))
+    await drain()
+    assert not repeat.done()
+    report_status(peripheral, 0)
+    release.set()
+
+    # The first start still needs its rollback, but the second must never reach BLE.
+    async with asyncio.timeout(2):
+        results = await asyncio.gather(first, repeat, return_exceptions=True)
+    assert all(isinstance(result, HomeAssistantError) for result in results)
+    assert [c.args[0].uuid for c in peripheral.write_gatt_char.await_args_list] == [on, off]
+
+
 @pytest.mark.parametrize(
     "on,off,mask",
     [
@@ -361,6 +428,31 @@ async def test_start_confirmation_uses_only_current_evidence(
     assert writes == ([on] if report == "fresh" else [on, off])
     assert peripheral.values[UUID_PUMP_NOTIFICATIONS] == (active if report == "fresh" else bytes(2))
     assert manager.connected
+
+
+@pytest.mark.parametrize(
+    "on,mask", [(UUID_HEAT_ON, HEATER_ENABLED_MASK), (UUID_PUMP_ON, PUMP_ENABLED_MASK)]
+)
+@pytest.mark.parametrize("lost_reply", [True, False])
+async def test_unconfirmed_start_leaves_panel_restart_alone(
+    manager, peripheral, on, mask, lost_reply
+):
+    peripheral.values[UUID_PUMP_NOTIFICATIONS] = bytes(2)
+    await connect_manager(manager)
+
+    async def write(characteristic, data, **kwargs):
+        await peripheral.write(characteristic, data, **kwargs)
+        if characteristic.uuid == on:
+            for status in (mask, 0, mask):
+                report_status(peripheral, status)
+            if lost_reply:
+                raise BleakError("Reply lost")
+
+    peripheral.write_gatt_char.side_effect = write
+    with pytest.raises(HomeAssistantError, match="Could not confirm|stopped before confirmation"):
+        await manager.write_gatt_command(on, b"\x01")
+    peripheral.write_gatt_char.assert_awaited_once()
+    assert peripheral.values[UUID_PUMP_NOTIFICATIONS] == mask.to_bytes(2, "little")
 
 
 @pytest.mark.parametrize("failure", ["busy", "lost_reply", "poll", "malformed", "missing", "eof"])
@@ -498,6 +590,38 @@ async def test_readable_status_does_not_reuse_off_from_before_panel_change(
         await manager.async_user_disconnect()
     assert manager.connected and manager.state.heat_state is None
     peripheral.disconnect.assert_not_awaited()
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+@pytest.mark.parametrize("fresh", [False, True])
+async def test_each_off_write_needs_its_own_evidence(
+    manager, peripheral, monkeypatch, disconnect, fresh
+):
+    monkeypatch.setattr(bt, "IO_TIMEOUT", 0.1)
+    await connect_manager(manager)
+
+    async def write(characteristic, data, **kwargs):
+        if characteristic.uuid == UUID_HEAT_OFF:
+            await peripheral.write(characteristic, data, **kwargs)
+            report_status(peripheral, 0)
+            # The panel starts air silently between the two writes.
+            peripheral.values[UUID_PUMP_NOTIFICATIONS] = PUMP_ENABLED_MASK.to_bytes(2, "little")
+        elif fresh:
+            await peripheral.write(characteristic, data, **kwargs)
+            report_status(peripheral, 0)
+        # Otherwise pump OFF is acknowledged but ignored.
+
+    peripheral.write_gatt_char.side_effect = write
+    peripheral.read_gatt_char.side_effect = BleakError("Read failed")
+    stop = manager.async_user_disconnect if disconnect else manager.async_stop_outputs
+    if fresh:
+        await stop()
+        assert manager.connected is not disconnect
+    else:
+        with pytest.raises(HomeAssistantError, match="did not confirm"):
+            await stop()
+        assert manager.connected
+        assert manager.state.pump_state is None
 
 
 @pytest.mark.parametrize("still_on", [True, False])

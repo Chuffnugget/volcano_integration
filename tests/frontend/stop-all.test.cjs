@@ -98,6 +98,24 @@ for (const [role, other, service] of [["heat", "air", "heat_on"], ["air", "heat"
   });
 }
 
+for (const control of ["air", "run-pump", 'script-run[data-entity="script.session"]']) {
+  test(`a press on disabled ${control} cannot start it after shutdown`, async ({
+    page, button, holdButton, enableScriptButtons,
+  }) => {
+    await page.setViewportSize({ width: 820, height: 1400 });
+    await enableScriptButtons({ show_stop_all: true, show_timed_pump: true });
+    await page.evaluate(() => { demo.pauseServices = ["stop_all"]; });
+    await button("stop-all").click();
+    assert.ok(await button(control).isDisabled());
+    await holdButton(control);
+    await page.evaluate(() => demo.resumeServices.stop_all());
+    await page.waitForFunction(() => !demo.card._stopping);
+    assert.ok(await button(control).isEnabled());
+    await page.mouse.up();
+    assert.deepEqual(await page.evaluate(() => demo.calls.map(c => c.service)), ["stop_all"]);
+  });
+}
+
 test("Stop all can interrupt other controls without forgetting a pending Disconnect", async ({
   page, button, iconLit, enableExtras,
 }) => {

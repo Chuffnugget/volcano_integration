@@ -28,6 +28,7 @@ def test_release_archive_and_version(tmp_path):
             "standby.py",
             "activity.py",
             "events.py",
+            "device_action.py",
             "device_trigger.py",
             "device_condition.py",
             "temperature_triggers.py",

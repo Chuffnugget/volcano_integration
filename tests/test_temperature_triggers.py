@@ -10,17 +10,21 @@ from homeassistant.components.device_automation import (
 )
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import trigger
+from homeassistant.helpers.translation import async_get_translations
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.volcano_integration import device_trigger
 from custom_components.volcano_integration.const import (
     DOMAIN,
+    HEATER_ENABLED_MASK,
+    PUMP_ENABLED_MASK,
     UUID_HEATER_SETPOINT,
     UUID_PUMP_NOTIFICATIONS,
     UUID_TEMP,
 )
 
 from .conftest import connect_manager, drain
+from .test_standby import report
 
 BELOW = "temperature_below_target"
 STABLE = "temperature_stable"
@@ -78,6 +82,9 @@ async def test_editor_schema(hass, config, kind, expected):
         hass, DeviceAutomationType.TRIGGER, rule
     )
     assert {f["name"] for f in fields["extra_fields"]} == expected.keys()
+    labels = await async_get_translations(hass, "en", "device_automation", [DOMAIN])
+    for field in expected:
+        assert labels[f"component.{DOMAIN}.device_automation.extra_fields.{field}"]
     validated = await device_trigger.async_validate_trigger_config(hass, rule)
     assert expected.items() <= validated.items()
 
@@ -122,6 +129,90 @@ async def test_sample_expires_while_verifying_target(
         remove()
 
 
+@pytest.mark.parametrize("targets", [(171, 170), (172, 171), (172, 170, 171)])
+async def test_lower_target_needs_a_new_baseline_after_intermediate_edits(
+    hass, watch, sample, peripheral, targets
+):
+    await sample(169.9)
+    calls, remove = await watch("target_temperature_reached")
+    try:
+        target = targets[-1]
+        for index, value in enumerate(targets):
+            if index == 1:
+                # The device crosses the final target before HA lowers the setpoint.
+                peripheral.values[UUID_TEMP] = (target * 10 + 1).to_bytes(2, "little")
+            await hass.services.async_call(
+                DOMAIN,
+                "set_temperature",
+                {"temperature": value, "wait_until_reached": False},
+                blocking=True,
+            )
+        await sample(target + 0.1)
+        assert not calls
+        await sample(target - 0.1)
+        await sample(target)
+        assert [(e["target"], e["temperature"]) for e in calls] == [(target, target)]
+    finally:
+        remove()
+
+
+@pytest.mark.parametrize("off_report", [0, PUMP_ENABLED_MASK])
+async def test_panel_start_after_fresh_heat_off_cannot_claim_an_earlier_crossing(
+    watch, integration, peripheral, off_report
+):
+    peripheral.notify_only(UUID_PUMP_NOTIFICATIONS)
+    peripheral.values[UUID_TEMP] = (1699).to_bytes(2, "little")
+    await connect_manager(integration)
+    await drain()
+    report(peripheral, 0)
+    calls, remove = await watch("target_temperature_reached")
+
+    async def start_during_verification(uuid):
+        if uuid == UUID_HEATER_SETPOINT:
+            assert integration.state.current_temperature == 170.1
+            report(peripheral, off_report)
+            report(peripheral, off_report | HEATER_ENABLED_MASK)
+        return await peripheral.read(uuid)
+
+    try:
+        peripheral.read_gatt_char.side_effect = start_during_verification
+        peripheral.values[UUID_TEMP] = (1701).to_bytes(2, "little")
+        await integration._read_temperature()
+        await drain()
+        assert integration.state.heat_state is True
+        assert not calls
+        peripheral.read_gatt_char.side_effect = peripheral.read
+        for temperature in (1701, 1699, 1700):
+            peripheral.values[UUID_TEMP] = temperature.to_bytes(2, "little")
+            await integration._read_temperature()
+            await drain()
+        assert [event["temperature"] for event in calls] == [170]
+    finally:
+        remove()
+
+
+async def test_poll_only_panel_start_can_confirm_first_reading_from_cold(
+    watch, integration, peripheral
+):
+    peripheral.properties[UUID_PUMP_NOTIFICATIONS] = ["read"]
+    peripheral.values[UUID_PUMP_NOTIFICATIONS] = bytes(2)
+    peripheral.values[UUID_TEMP] = bytes.fromhex("ffff")
+    await connect_manager(integration)
+    await drain()
+    calls, remove = await watch("target_temperature_reached")
+    try:
+        await integration.set_heater_temperature(40)
+        peripheral.values[UUID_TEMP] = (400).to_bytes(2, "little")
+        peripheral.values[UUID_PUMP_NOTIFICATIONS] = HEATER_ENABLED_MASK.to_bytes(2, "little")
+        async with integration._io_lock:
+            # Polling learns of the start just after sampling the temperature.
+            await integration._poll_sensors()
+        await drain()
+        assert [(e["target"], e["temperature"]) for e in calls] == [(40, 40)]
+    finally:
+        remove()
+
+
 async def test_crossing_is_per_rule_and_uses_temperature_differences(watch, sample):
     await sample(160)
     first, stop_first = await watch(BELOW, gap=9, unit="°F")
@@ -154,6 +245,28 @@ async def test_first_sample_after_connect_and_attach(watch, integration, periphe
     finally:
         stop_before()
         stop_after()
+
+
+async def test_temperature_rules_attach_before_entry_setup(hass, entry, watch, peripheral, freezer):
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    below, stop_below = await watch(BELOW)
+    stable, stop_stable = await watch(STABLE, duration="1")
+    try:
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        manager = await connect_manager(entry.runtime_data)
+        await drain()
+        freezer.tick(1)
+        await manager._read_temperature()
+        await drain()
+        assert [(e["tolerance"], e["duration"], e["unit"]) for e in stable] == [(1, 1, "°C")]
+
+        peripheral.values[UUID_TEMP] = (1650).to_bytes(2, "little")
+        await manager._read_temperature()
+        await drain()
+        assert [(e["gap"], e["unit"]) for e in below] == [(5, "°C")]
+    finally:
+        stop_below()
+        stop_stable()
 
 
 @pytest.mark.parametrize(

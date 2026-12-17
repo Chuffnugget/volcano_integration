@@ -9,6 +9,8 @@ export function setup(card, options = {}) {
     keys[key] = key;
     ids[key] = `${domain}.renamed_${key}`;
   }
+  keys.airOff = "pump_off_button";
+  ids.airOff = "button.renamed_air_off";
   const registry = Object.entries(ids).map(([role, entity_id]) => ({
     entity_id, device_id: "volcano-one", platform: "volcano_integration", unique_id: `volcano_${keys[role]}_aa:bb:cc:dd:ee:ff`, disabled_by: null,
   }));
@@ -24,6 +26,7 @@ export function setup(card, options = {}) {
       [ids.air]: { state: "OFF", attributes: {} },
       [ids.heatOn]: { state: "unknown", attributes: {} },
       [ids.airOn]: { state: "unknown", attributes: {} },
+      [ids.airOff]: { state: "unknown", attributes: {} },
       [ids.connection]: { state: "CONNECTED", attributes: {} },
       [ids.brightness]: { state: "80", attributes: { min: 0, max: 100, step: 1, unit_of_measurement: "%" } },
       [ids.shutoff]: { state: "120", attributes: { min: 30, max: 360, step: 1, unit_of_measurement: "min" } },

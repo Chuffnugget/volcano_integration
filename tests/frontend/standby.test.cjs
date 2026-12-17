@@ -21,6 +21,56 @@ for (const input of ["Home", "click"]) {
   });
 }
 
+for (const press of ["right", "middle", "disabled", "interrupted", "reset", "remount", "wrong pointer", "drag"]) {
+  test(`${press} on unset normal brightness saves only a deliberate primary selection`, async ({
+    page, enableExtras, resetCard,
+  }) => {
+    await enableExtras(standby);
+    await page.evaluate(() => {
+      demo.update("connection", "DISCONNECTED");
+      demo.update("active_brightness", "unknown");
+    });
+    const active = slider(page, "Normal display brightness");
+    const box = await active.boundingBox();
+    const startLookup = async () => {
+      await page.evaluate(() => {
+        demo.hass.callWS = () => new Promise(resolve => { demo.finishLookup = () => resolve(demo.registry); });
+        demo.registryChanged();
+      });
+      await page.waitForFunction(() => Boolean(demo.finishLookup));
+    };
+    if (press === "right" || press === "middle") await active.click({ button: press });
+    else {
+      if (press === "disabled") await startLookup();
+      await page.mouse.move(box.x + (press === "wrong pointer" ? 1 : box.width / 2), box.y + box.height / 2);
+      await page.mouse.down();
+      if (press === "wrong pointer") {
+        await active.dispatchEvent("pointerup", { pointerId: 99, button: 0, isPrimary: false });
+        assert.deepEqual(await page.evaluate(() => demo.calls), []);
+      }
+      if (press === "interrupted") await startLookup();
+      if (press === "disabled" || press === "interrupted") {
+        await page.evaluate(() => demo.finishLookup());
+        await page.waitForFunction(() => !demo.card._loading);
+      }
+      if (press === "reset" || press === "remount") {
+        await resetCard(press === "reset" ? "colour change" : "remount");
+        await page.mouse.move(box.x + box.width / 3, box.y + box.height / 2);
+      }
+      if (press === "disabled") await page.mouse.move(box.x - 5, box.y + box.height / 2);
+      await page.mouse.up();
+    }
+    const expected = press === "drag" ? 50 : press === "wrong pointer" ? 0 : null;
+    assert.deepEqual(await page.evaluate(() => demo.calls.map(c => c.data)), expected == null
+      ? [] : [{ entity_id: "number.renamed_active_brightness", value: expected }]);
+    assert.equal(await active.getAttribute("aria-valuetext"), expected == null ? "Not set" : `${expected}%`);
+    if (press === "disabled") {
+      await active.press("ArrowRight");
+      assert.equal(await active.getAttribute("aria-valuetext"), "1%");
+    }
+  });
+}
+
 test("a missing Bluetooth Status sensor leaves the standby countdown visible", async ({ page, enableExtras }) => {
   await enableExtras(standby);
   await page.evaluate(() => {

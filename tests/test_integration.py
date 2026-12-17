@@ -99,8 +99,20 @@ async def test_two_entries_require_target_and_unload_does_not_remove_services(
         second_write.assert_not_awaited()
         assert await hass.config_entries.async_unload(second.entry_id)
         assert hass.services.has_service(DOMAIN, "pump_on")
+        # Reloading one entry must never redirect a script to the other heater.
+        for action, data in (
+            ("heat_on", {}),
+            ("pump_on", {}),
+            ("run_pump", {"seconds": 1}),
+            ("set_temperature", {"temperature": 180}),
+        ):
+            with pytest.raises(ServiceValidationError, match="Select a loaded"):
+                await hass.services.async_call(DOMAIN, action, data, blocking=True)
+        await hass.services.async_call(
+            DOMAIN, "heat_on", {"device_id": first_device.id}, blocking=True
+        )
         await hass.services.async_call(DOMAIN, "pump_off", {}, blocking=True)
-        assert first_write.await_count == 2
+        assert first_write.await_count == 3
 
 
 async def test_unload_failure_keeps_runtime(hass, entry, integration):

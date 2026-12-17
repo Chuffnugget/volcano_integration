@@ -19,6 +19,43 @@
     }
   },
   "device_automation": {
+    "action_type": {
+      "connect": "Connect to Bluetooth",
+      "disconnect": "Turn off heat and air and disconnect",
+      "heat_on": "Turn on the heater",
+      "heat_off": "Turn off the heater",
+      "pump_on": "Turn on the air pump",
+      "pump_off": "Turn off the air pump",
+      "run_pump": "Run the air pump on a timer",
+      "set_temperature": "Set the target temperature",
+      "set_led_brightness": "Set display brightness",
+      "set_auto_shutoff_setting": "Set the heater auto shutoff time",
+      "wake_display": "Wake the display",
+      "enter_standby": "Dim the display now",
+      "restart_standby_countdown": "Restart the display dimming countdown",
+      "wait_until_connected": "Wait for Bluetooth to connect",
+      "wait_for_temperature": "Wait for the target temperature",
+      "wait_until_outputs_off": "Wait for heat and air to turn off",
+      "stop_all": "Stop all"
+    },
+    "extra_fields": {
+      "wait_until_connected": "Wait for the first readings",
+      "timeout": "Timeout",
+      "seconds": "Pump duration",
+      "temperature": "Target temperature",
+      "gap": "Degrees below target",
+      "tolerance": "Allowed difference from target",
+      "duration": "Time within range",
+      "unit": "Temperature unit",
+      "wait_until_reached": "Wait for the target temperature",
+      "brightness": "Display brightness",
+      "minutes": "Auto shutoff time",
+      "stop_entities": "Scripts and automations to stop"
+    },
+    "extra_fields_descriptions": {
+      "temperature": "Enter the temperature in °C, even if the Volcano displays °F.",
+      "stop_entities": "Cancels selected runs without disabling automations, then tries to turn off heat and air. If shutdown isn’t confirmed, check the Volcano."
+    },
     "trigger_type": {
       "connected": "Bluetooth connected",
       "disconnected": "Bluetooth disconnected",

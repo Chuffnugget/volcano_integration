@@ -123,6 +123,8 @@ class AutoStandby:
         if enabled is not None:
             self.enabled = enabled
         if self.enabled:
+            if active_brightness is not None:
+                self.manager.normal_brightness_changed()
             self._active = self.active_brightness
         self._save()
         if was_enabled and not self.enabled:

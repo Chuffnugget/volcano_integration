@@ -47,6 +47,73 @@ for (const change of ["Stop all", "reconnect", "target rename", "unrelated refre
   });
 }
 
+const refreshChanges = ["unrelated", "renamed", "failed", "unit", "panel", "Stop all", "timeout"];
+for (const [input, change] of refreshChanges.flatMap(change => [["pointer", change], ["Space", change]])) {
+  test(`preset ${input} released during a pending registry lookup: ${change}`, async ({
+    page, button, enablePresets, holdButton, presetButton,
+  }) => {
+    await page.setViewportSize({ width: 440, height: 1500 });
+    if (change === "timeout") await page.clock.install();
+    await enablePresets({ show_stop_all: true });
+    if (input === "Space") {
+      await presetButton(185).focus();
+      await page.keyboard.down("Space");
+    } else await holdButton('temperature-preset[data-celsius="185"]');
+    await page.evaluate(() => {
+      demo.hass.callWS = () => new Promise((resolve, reject) => {
+        demo.finishLookup = failed => failed ? reject(new Error("Offline")) : resolve(demo.registry);
+      });
+      demo.registryChanged();
+    });
+    await page.waitForFunction(() => demo.finishLookup !== undefined);
+    if (input === "Space") await page.keyboard.up("Space");
+    else await page.mouse.up();
+    assert.deepEqual(await page.evaluate(() => demo.calls), []);
+    assert.ok(await presetButton(190).isDisabled());
+    assert.ok(await presetButton(185).isDisabled());
+    if (change === "Stop all") await button("stop-all").press("Enter");
+    if (change === "timeout") await page.clock.runFor(5100);
+    await page.evaluate(change => {
+      if (change === "renamed") {
+        demo.registry.find(entry => entry.entity_id === demo.ids.target).entity_id = "number.other";
+        demo.hass.states["number.other"] = demo.hass.states[demo.ids.target];
+      }
+      if (change === "unit") demo.setDeviceUnit("F");
+      if (change === "panel") demo.update("target", "175");
+      demo.finishLookup(change === "failed");
+    }, change);
+    await page.waitForFunction(() => !demo.card._loading);
+    const calls = await page.evaluate(() => demo.calls);
+    if (change === "unrelated") {
+      assert.deepEqual(calls, [{
+        domain: "number", service: "set_value", data: { entity_id: "number.renamed_target", value: 185 },
+      }]);
+    } else {
+      assert.deepEqual(calls.map(call => call.service), change === "Stop all" ? ["stop_all"] : []);
+    }
+  });
+}
+
+test("a preset queued during a registry lookup survives confirmation of the previous target", async ({
+  page, button, enablePresets, presetButton,
+}) => {
+  await enablePresets();
+  await page.evaluate(() => { demo.pauseServices = ["set_value"]; });
+  await button("increase").click();
+  await presetButton(185).focus();
+  await page.keyboard.down("Space");
+  await page.evaluate(() => {
+    demo.hass.callWS = () => new Promise(resolve => { demo.finishLookup = () => resolve(demo.registry); });
+    demo.registryChanged();
+  });
+  await page.keyboard.up("Space");
+  await page.evaluate(() => { demo.pauseServices = []; demo.resumeServices.set_value(); });
+  assert.deepEqual(await page.evaluate(() => demo.calls.map(c => c.data.value)), [181]);
+  await page.evaluate(() => demo.finishLookup());
+  await page.waitForFunction(() => !demo.card._loading);
+  assert.deepEqual(await page.evaluate(() => demo.calls.map(c => c.data.value)), [181, 185]);
+});
+
 for (const deviceUnit of ["C", "F"]) {
   for (const entityUnit of ["C", "F"]) {
     test(`presets and typed targets use ${deviceUnit} with an HA entity in ${entityUnit}`, async ({

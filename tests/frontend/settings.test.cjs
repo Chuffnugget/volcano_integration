@@ -103,6 +103,43 @@ test("auto shutoff follows HA after editing back to the original value", async (
   assert.equal(await input.inputValue(), "180");
 });
 
+for (const change of ["unrelated", "submitted during lookup", "rebound", "edited elsewhere", "failed"]) {
+  test(`auto shutoff draft across a registry lookup: ${change}`, async ({ page, enableExtras }) => {
+    await enableExtras();
+    const timer = page.locator("#shutoff");
+    await timer.fill("185");
+    await page.evaluate(() => {
+      demo.hass.callWS = () => new Promise((resolve, reject) => {
+        demo.finishLookup = failed => failed ? reject(new Error("Offline")) : resolve(demo.registry);
+      });
+      demo.registryChanged();
+    });
+    await page.waitForFunction(() => Boolean(demo.finishLookup));
+    assert.equal(await timer.inputValue(), "185");
+    assert.ok(await timer.evaluate(input => input.matches(":focus")));
+    if (change !== "unrelated") await page.keyboard.press("Enter");
+    assert.deepEqual(await page.evaluate(() => demo.calls), []);
+    await page.evaluate(change => {
+      if (change === "rebound") {
+        demo.registry.find(entry => entry.entity_id === demo.ids.shutoff).entity_id = "number.another";
+        demo.hass.states["number.another"] = demo.hass.states[demo.ids.shutoff];
+      }
+      if (change === "edited elsewhere") demo.update("shutoff", "150");
+      demo.finishLookup(change === "failed");
+    }, change);
+    await page.waitForFunction(() => !demo.card._loading);
+    if (change === "unrelated") {
+      assert.equal(await timer.inputValue(), "185");
+      assert.deepEqual(await page.evaluate(() => demo.calls), []);
+      await page.keyboard.press("Enter");
+    }
+    const saved = change === "unrelated" || change === "submitted during lookup";
+    assert.deepEqual(await page.evaluate(() => demo.calls.map(c => c.data)), saved
+      ? [{ entity_id: "number.renamed_shutoff", value: 185 }] : []);
+    assert.equal(await timer.inputValue(), saved ? "185" : change === "edited elsewhere" ? "150" : "120");
+  });
+}
+
 test("brightness follows HA after dragging back to the starting value", async ({ page, enableExtras }) => {
   await enableExtras();
   await page.evaluate(() => demo.update("brightness", "50"));
@@ -282,6 +319,45 @@ for (const [action, role, value] of [
     assert.equal(calls.length, 2);
     assert.equal(calls[1].data.entity_id, await page.evaluate(role => demo.ids[role], role));
     if (value != null) assert.equal(calls[1].data.value, value);
+  });
+}
+
+for (const action of ["increase", "preset", "preset across refresh", "typed target"]) {
+  test(`a newer target cancels an unsent ${action} while saving auto shutoff`, async ({
+    page, button, enableExtras, holdButton, presetButton, stateText, temperatureInput,
+  }) => {
+    await page.setViewportSize({ width: 440, height: 1500 });
+    await enableExtras({ show_temperature_presets: true });
+    await page.evaluate(() => { demo.pauseServices = ["set_value"]; });
+    await page.locator("#shutoff").fill("135");
+    if (action === "preset across refresh") {
+      await holdButton('temperature-preset[data-celsius="230"]');
+      await page.evaluate(() => {
+        demo.hass.callWS = () => new Promise(resolve => { demo.finishLookup = () => resolve(demo.registry); });
+        demo.registryChanged();
+      });
+      await page.mouse.up();
+      await page.evaluate(() => demo.finishLookup());
+      await page.waitForFunction(() => !demo.card._loading);
+    } else if (action === "typed target") {
+      await button("target-edit").click();
+      await temperatureInput().fill("230");
+      await temperatureInput().press("Enter");
+    } else if (action === "preset") await presetButton(230).click();
+    else await button("increase").click();
+    assert.match(await stateText(), /Target temperature: (181|230)/);
+    await page.evaluate(() => {
+      demo.update("target", "165");
+      demo.pauseServices = [];
+      demo.resumeServices.set_value();
+    });
+    await page.waitForFunction(() => !demo.card._savingShutoff());
+    assert.deepEqual(await page.evaluate(() => demo.calls.map(c => c.data)), [
+      { entity_id: "number.renamed_shutoff", value: 135 },
+    ]);
+    assert.match(await stateText(), /Target temperature: 165/);
+    await button("increase").click();
+    assert.equal(await page.evaluate(() => demo.calls.at(-1).data.value), 166);
   });
 }
 

@@ -7,6 +7,7 @@ from math import ceil
 
 from homeassistant.components import bluetooth
 from homeassistant.components.sensor import (
+    RestoreSensor,
     SensorDeviceClass,
     SensorEntity,
     SensorEntityDescription,
@@ -137,6 +138,7 @@ async def async_setup_entry(hass, entry, async_add_entities) -> None:
             StandbyStatusSensor(manager, entry),
             *(HistorySensor(manager, entry, key, name) for key, name in HISTORY),
             SessionDuration(manager, entry, "session_duration"),
+            LastSessionDuration(manager, entry, "last_session_duration"),
             StandbyRemaining(manager, entry, "standby_remaining"),
             TemperatureDifference(manager, entry, "temperature_difference"),
             BluetoothSignal(manager, entry, "bluetooth_signal_strength"),
@@ -173,6 +175,8 @@ class HistorySensor(VolcanoEntity, SensorEntity, RestoreEntity):
             setattr(history, self.key, when)
             if self.key == "last_connection_failure":
                 history.failure_reason = previous.attributes.get("reason")
+                # Bluetooth Status may already have published its initial state.
+                self.manager.notify_listeners()
 
     @property
     def native_value(self) -> datetime | None:
@@ -215,6 +219,37 @@ class SessionDuration(DurationSensor):
         ):
             return None
         return self.manager.activity.elapsed()
+
+
+class LastSessionDuration(DurationSensor, RestoreSensor):
+    """Keep the last complete session, even if HA displays durations in minutes."""
+
+    _attr_name = "Last session duration"
+    _attr_icon = "mdi:timer-check-outline"
+
+    @property
+    def available(self) -> bool:
+        return True
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        previous = await self.async_get_last_sensor_data()
+        if (duration := self.manager.activity.last_complete_duration) is not None:
+            self._attr_native_value = duration
+        elif (
+            previous is not None
+            and previous.native_unit_of_measurement == UnitOfTime.SECONDS
+            and type(previous.native_value) is int
+            and previous.native_value >= 0
+        ):
+            self._attr_native_value = previous.native_value
+
+    @callback
+    def _handle_update(self) -> None:
+        duration = self.manager.activity.last_complete_duration
+        if duration is not None and duration != self.native_value:
+            self._attr_native_value = duration
+            self.async_write_ha_state()
 
 
 class StandbyRemaining(DurationSensor):
@@ -387,7 +422,16 @@ class VolcanoSensor(VolcanoEntity, SensorEntity):
                 "temperature_unit_fallback": self.manager.state.temperature_unit_fallback,
             }
         if self.entity_description.key == "bt_status":
-            return {"connection_requested": self.manager.connection_requested}
+            activity = self.manager.activity
+            attributes = {
+                "connection_requested": self.manager.connection_requested,
+                "retry_count": activity.retry_count,
+            }
+            if activity.next_retry_at is not None:
+                attributes["next_retry_at"] = activity.next_retry_at.isoformat()
+            if activity.failure_reason:
+                attributes["last_failure_reason"] = activity.failure_reason
+            return attributes
         if self.entity_description.key in {"heat_status", "pump_status"}:
             return {"raw_status": self.manager.state.raw_status}
         return None

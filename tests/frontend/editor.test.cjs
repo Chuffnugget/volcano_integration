@@ -135,6 +135,18 @@ test("remounting cleans registry listeners and reconnects them once", async ({ p
   assert.equal(await page.evaluate(() => demo.subscriptions), 1);
 });
 
+test("both editors accept the same whole acceleration percentages as YAML", async ({ page }) => {
+  const fields = await page.evaluate(() => ["hybrid", "mini"].map(type => {
+    const editor = document.createElement(`volcano-${type}-card-editor`);
+    editor.setConfig({ device: "volcano-one", temperature_acceleration: 75 });
+    editor.hass = demo.hass;
+    const form = editor.shadowRoot.querySelector("ha-form");
+    const field = form.schema.find(f => f.name === "temperature_acceleration");
+    return [field.selector.number.step, form.data.temperature_acceleration];
+  }));
+  assert.deepEqual(fields, [[1, 75], [1, 75]]);
+});
+
 test("visual editor needs only a device, and preserves unrelated card options", async ({ page }) => {
   const result = await page.evaluate(async () => {
     let loadedForm = false;

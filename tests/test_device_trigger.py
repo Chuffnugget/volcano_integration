@@ -4,6 +4,7 @@ import logging
 
 import pytest
 import voluptuous as vol
+from homeassistant.components.automation.config import async_validate_config
 from homeassistant.components.device_automation import (
     DeviceAutomationType,
     InvalidDeviceAutomationConfig,
@@ -51,6 +52,21 @@ async def test_reject_unknown_type_or_unrelated_device(hass, device_id):
             await device_trigger.async_validate_trigger_config(
                 hass, {**config, "device_id": other_id}
             )
+
+
+@pytest.mark.parametrize("bad_type", [["heat_on", "air_on"], {"heat_on": True}])
+async def test_malformed_trigger_does_not_block_other_automations(hass, device_id, bad_type):
+    bad = {"trigger": "device", "domain": DOMAIN, "device_id": device_id, "type": bad_type}
+    good = {"trigger": "event", "event_type": "example"}
+    config = {
+        "automation": [
+            {"alias": "Invalid", "triggers": [bad], "actions": [{"delay": 1}]},
+            {"alias": "Unrelated", "triggers": [good], "actions": [{"delay": 1}]},
+        ]
+    }
+    validated = await async_validate_config(hass, config)
+    valid = [item["alias"] for item in validated["automation"] if not item.validation_error]
+    assert valid == ["Unrelated"]
 
 
 async def test_trigger_filters_events_and_detaches(hass, device_id):

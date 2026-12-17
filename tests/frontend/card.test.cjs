@@ -1,5 +1,6 @@
 const assert = require("node:assert/strict");
 const { test, cardResets } = require("./helpers.cjs");
+const { mountMini } = require("./browser.cjs");
 
 test("renamed temperature entities keep the default display colours", async ({ page, stateText }) => {
   assert.match(await stateText(), /Current temperature: 180. Target temperature: 180 degrees Celsius/);
@@ -69,6 +70,20 @@ test("an assistive click works during a held mouse press and on its own", async 
   assert.deepEqual(await page.evaluate(() => demo.calls.map(call => call.service)), ["heat_off", "heat_on"]);
 });
 
+test("Space works once if the browser delivers the keys without a click", async ({ page, button }) => {
+  await button("heat").evaluate(el => {
+    el.focus();
+    const key = type => el.dispatchEvent(new KeyboardEvent(type, { key: " ", cancelable: true }));
+    key("keyup");
+    key("keydown");
+    key("keyup");
+    key("keyup");
+  });
+  assert.deepEqual(await page.evaluate(() => demo.calls.map(call => call.service)), ["heat_on"]);
+  await button("heat").press("Space");
+  assert.deepEqual(await page.evaluate(() => demo.calls.map(call => call.service)), ["heat_on", "heat_off"]);
+});
+
 test("a pointer click needs its own uncancelled press", async ({ page, button }) => {
   await button("heat").evaluate(el => {
     el.dispatchEvent(new PointerEvent("pointerdown", { pointerId: 7 }));
@@ -89,6 +104,72 @@ test("releasing OFF after an external stop cannot restart heat or air", async ({
     await page.mouse.up();
     assert.equal(await button(role).getAttribute("aria-pressed"), "false");
   }
+  assert.deepEqual(await page.evaluate(() => demo.calls), []);
+});
+
+for (const layout of ["Hybrid", "Mini"]) {
+  for (const input of ["mouse", "touch"]) {
+    test(`${layout} ignores a ${input} press begun on disabled HEAT during Stop all`, async ({ page, enableExtras }) => {
+      if (layout === "Mini") await mountMini(page, { show_stop_all: true });
+      else await enableExtras();
+      await page.evaluate(() => {
+        demo.update("air", "ON");
+        demo.pauseServices = ["stop_all"];
+      });
+      await page.locator(".stop-all").click();
+      const heat = page.locator("button.heat");
+      assert.ok(await heat.isDisabled());
+      const box = await heat.boundingBox();
+      const point = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+      const session = await page.context().newCDPSession(page);
+      if (input === "touch") {
+        await session.send("Emulation.setTouchEmulationEnabled", { enabled: true });
+        await session.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
+      } else {
+        await page.mouse.move(point.x, point.y);
+        await page.mouse.down();
+      }
+      await page.evaluate(() => demo.resumeServices.stop_all());
+      await page.waitForFunction(() => !demo.card._stopping);
+      assert.ok(await heat.isEnabled());
+      if (input === "touch") {
+        await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      } else await page.mouse.up();
+      assert.deepEqual(await page.evaluate(() => demo.calls.map(c => c.service)), ["stop_all"]);
+      await heat.press("Space");
+      assert.deepEqual(await page.evaluate(() => demo.calls.map(c => c.service)), ["stop_all", "heat_on"]);
+    });
+  }
+
+  for (const role of ["heat", "air"]) {
+    test(`${layout} discards an old ${role} stop after a physical restart`, async ({ page }) => {
+      if (layout === "Mini") await mountMini(page);
+      const control = page.locator(`button.${role}`);
+      await page.evaluate(role => demo.update(role, "ON"), role);
+      for (const input of ["mouse", "keyboard"]) {
+        if (input === "mouse") { await control.hover(); await page.mouse.down(); }
+        else { await control.focus(); await page.keyboard.down("Space"); }
+        await page.evaluate(role => {
+          demo.update(role, "OFF");
+          demo.update(role, "ON");
+        }, role);
+        if (input === "mouse") await page.mouse.up();
+        else await page.keyboard.up("Space");
+        assert.deepEqual(await page.evaluate(() => demo.calls), []);
+      }
+      await control.click();
+      assert.deepEqual(await page.evaluate(() => demo.calls.map(c => c.service)), [role === "heat" ? "heat_off" : "pump_off"]);
+    });
+  }
+}
+
+test("a held start cannot survive a temporarily unavailable ON button", async ({ page, holdButton }) => {
+  await holdButton("heat");
+  await page.evaluate(() => {
+    demo.update("heatOn", "unavailable");
+    demo.update("heatOn", "unknown");
+  });
+  await page.mouse.up();
   assert.deepEqual(await page.evaluate(() => demo.calls), []);
 });
 

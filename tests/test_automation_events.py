@@ -75,6 +75,43 @@ async def test_initial_readings_and_reconnect_do_not_replay_events(
         ]
 
 
+@pytest.mark.parametrize(("action", "trigger"), [("heat_on", "heat_on"), ("pump_on", "air_on")])
+async def test_start_before_first_status_report(
+    hass, integration, peripheral, events, action, trigger
+):
+    peripheral.notify_only(UUID_PUMP_NOTIFICATIONS)
+    peripheral.values[UUID_PUMP_NOTIFICATIONS] = bytes(2)
+    await connect_manager(integration)
+    await events()
+
+    async def write(characteristic, data, **kwargs):
+        await peripheral.write(characteristic, data, **kwargs)
+        peripheral.notification_callback(None, peripheral.values[UUID_PUMP_NOTIFICATIONS])
+
+    peripheral.write_gatt_char.side_effect = write
+    await hass.services.async_call(DOMAIN, action, {}, blocking=True)
+    await hass.services.async_call(DOMAIN, action, {}, blocking=True)
+    started, session = await events()
+    assert started["type"] == trigger
+    assert session["type"] == "session_started"
+    assert session["heating"] is (action == "heat_on")
+    assert session["air"] is (action == "pump_on")
+    report(peripheral, 0)
+    assert [e["type"] for e in await events()] == [
+        trigger.replace("_on", "_off"),
+        "outputs_off",
+        "session_ended",
+    ]
+
+
+async def test_first_passive_notification_does_not_replay_starts(integration, peripheral, events):
+    peripheral.notify_only(UUID_PUMP_NOTIFICATIONS)
+    await connect_manager(integration)
+    await events()
+    report(peripheral, HEATER_ENABLED_MASK | PUMP_ENABLED_MASK)
+    assert await events() == []
+
+
 async def test_connect_during_reload_reports_first_session(
     hass, entry, integration, peripheral, events
 ):
@@ -159,6 +196,45 @@ async def test_target_reached_once_per_heating_cycle_or_new_target(integration, 
         ("target_temperature_changed", 165),
         ("target_temperature_changed", 175),
         ("target_temperature_reached", None),
+    ]
+
+
+@pytest.mark.parametrize("missing", [False, True])
+async def test_lowering_target_between_samples(integration, peripheral, events, missing):
+    peripheral.values[UUID_TEMP] = (1690).to_bytes(2, "little")
+    peripheral.values[UUID_HEATER_SETPOINT] = (1850).to_bytes(2, "little")
+    await connect_manager(integration)
+    await events()
+    if missing:
+        peripheral.values[UUID_TEMP] = b""
+        await integration._poll_sensors()
+    # HA last saw 169, but the Volcano was already above 170 when we changed it.
+    peripheral.values[UUID_TEMP] = (1710).to_bytes(2, "little")
+    await integration.set_heater_temperature(170)
+    await integration._read_temperature()
+    await integration._read_temperature()
+    assert [e["type"] for e in await events()] == ["target_temperature_changed"]
+
+    for actual in (169, 170):
+        peripheral.values[UUID_TEMP] = (actual * 10).to_bytes(2, "little")
+        await integration._read_temperature()
+    assert [e["type"] for e in await events()] == ["target_temperature_reached"]
+
+
+async def test_unchanged_sample_after_lowering_target_arms_crossing(
+    integration, peripheral, events
+):
+    peripheral.values[UUID_TEMP] = (1600).to_bytes(2, "little")
+    await connect_manager(integration)
+    await events()
+    peripheral.values[UUID_HEATER_SETPOINT] = (1650).to_bytes(2, "little")
+    await integration._read_setpoint()
+    await integration._read_temperature()
+    peripheral.values[UUID_TEMP] = (1660).to_bytes(2, "little")
+    await integration._read_temperature()
+    assert [e["type"] for e in await events()] == [
+        "target_temperature_changed",
+        "target_temperature_reached",
     ]
 
 

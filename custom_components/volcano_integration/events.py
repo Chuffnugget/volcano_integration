@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 from homeassistant.core import callback
 from homeassistant.helpers import device_registry as dr
 
-from .const import DOMAIN, TEMP_POLL_INTERVAL
+from .const import DOMAIN, TEMP_POLL_INTERVAL, UUID_HEAT_ON, UUID_PUMP_ON
 from .models import VolcanoState
 
 if TYPE_CHECKING:
@@ -69,8 +69,8 @@ class _Crossing:
     deadline: float
 
     def expired(self, manager: "VolcanoBTManager") -> bool:
-        # A panel start can be discovered in the same poll. A later start
-        # from HA cannot make this sample part of the new cycle.
+        # Polling can discover a panel start just after the sample. A later
+        # OFF report or a new start from HA rules out that crossing.
         return (
             manager.heater_cycle_revision != self.heater_cycle_revision
             or manager.hass.loop.time() > self.deadline
@@ -85,8 +85,9 @@ class VolcanoEvents:
         self._entry_id = entry_id
         self._previous: VolcanoState | None = None
         self._last_connected_state = manager.state
-        self._session_active: bool | None = None
+        self._session_active = False
         self._reached = False
+        self._highest_target: float | None = None
         self._crossing: _Crossing | None = None
         self._checking = False
         self._enabled = manager.standby.enabled
@@ -108,7 +109,7 @@ class VolcanoEvents:
         previous = self._previous
         if not self.manager.connected:
             self._previous = None
-            self._session_active = None
+            self._session_active = False
             self._crossing = None
             self._countdown_deadline = None
             self._dimmed = self._reached = False
@@ -131,6 +132,7 @@ class VolcanoEvents:
         self._last_connected_state = self.manager.state
         self._previous = self.manager.last_readings
         if previous is None:
+            self._highest_target = self._previous.target_temperature
             self._fire("connected")
             if self._recovering:
                 self._recovering = False
@@ -175,7 +177,7 @@ class VolcanoEvents:
         # readings can come from different reports. Follow the session timer.
         state = self.manager.state
         if self.manager.activity.session_start is not None:
-            if self._session_active is False:
+            if not self._session_active and self.manager.activity.start_known:
                 self._fire("session_started", heating=state.heat_state, air=state.pump_state)
             self._session_active = True
         elif state.heat_state is False and state.pump_state is False:
@@ -185,12 +187,14 @@ class VolcanoEvents:
             self._session_active = False
 
     def _device_changes(self, old: VolcanoState, new: VolcanoState) -> None:
-        for name, before, after in (
-            ("heat", old.heat_state, new.heat_state),
-            ("air", old.pump_state, new.pump_state),
-            ("vibration", old.vibration, new.vibration),
+        for name, before, after, command in (
+            ("heat", old.heat_state, new.heat_state, UUID_HEAT_ON),
+            ("air", old.pump_state, new.pump_state, UUID_PUMP_ON),
+            ("vibration", old.vibration, new.vibration, None),
         ):
-            if before is not None and after != before:
+            if after != before and (
+                before is not None or (after and command and self.manager.start_pending(command))
+            ):
                 self._fire(f"{name}_{'on' if after else 'off'}")
 
         for trigger, before, after in (
@@ -208,6 +212,14 @@ class VolcanoEvents:
         target = new.target_temperature
         if old.target_temperature != target or old.heat_state != new.heat_state:
             self._reached = False
+            # A cold, idle Volcano is below every selectable target, including
+            # a lower one chosen before turning the heater on.
+            if state.temperature_below_range and state.heat_state is False:
+                self._highest_target = target
+            elif self._highest_target is not None and target is not None:
+                # Raising the target then returning to the original value
+                # still counts as a reduction until the next sample.
+                self._highest_target = max(self._highest_target, target)
             # Poll-only devices can report heat starting just after the
             # temperature sample in the same poll. Verify both under the lock.
             if old.target_temperature != target or not new.heat_state:
@@ -215,6 +227,8 @@ class VolcanoEvents:
         elif (
             not self._reached
             and target is not None
+            and self._highest_target is not None
+            and target >= self._highest_target
             and state.current_temperature is not None
             and state.current_temperature >= target
             and (
@@ -231,10 +245,16 @@ class VolcanoEvents:
     @callback
     def temperature_sample(self, manager: "VolcanoBTManager", sampled: bool) -> None:
         """Retry verification only on a fresh sample, even if the value is unchanged."""
-        if not sampled or manager is not self.manager or self._crossing is None:
+        if not sampled or manager is not self.manager or not manager.connected:
             return
         target = manager.last_readings.target_temperature
         temperature = manager.state.current_temperature
+        # Even an unchanged reading can establish the new baseline.
+        self._highest_target = (
+            target if temperature is not None or manager.state.temperature_below_range else None
+        )
+        if self._crossing is None:
+            return
         if (
             manager.disconnecting
             or target is None

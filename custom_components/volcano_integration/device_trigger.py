@@ -39,9 +39,17 @@ _TEMPERATURE_FIELDS = {
 }
 
 
+def _temperature_fields(config: ConfigType) -> dict:
+    # A YAML list or mapping must fail validation before the dictionary lookup.
+    kind = config.get(CONF_TYPE)
+    if not isinstance(kind, str):
+        raise vol.Invalid("Expected one Volcano trigger type", path=[CONF_TYPE])
+    return _TEMPERATURE_FIELDS.get(kind, {})
+
+
 async def async_get_trigger_capabilities(hass: HomeAssistant, config: ConfigType) -> dict:
     """Offer per-automation thresholds, independent of either display unit."""
-    if fields := _TEMPERATURE_FIELDS.get(config[CONF_TYPE]):
+    if fields := _temperature_fields(config):
         return {"extra_fields": vol.Schema(fields)}
     return {}
 
@@ -66,10 +74,7 @@ async def async_get_triggers(hass: HomeAssistant, device_id: str) -> list[Config
     ]
 
 
-async def async_validate_trigger_config(hass: HomeAssistant, config: ConfigType) -> ConfigType:
-    """Reject a trigger copied from another device."""
-    fields = _TEMPERATURE_FIELDS.get(config.get(CONF_TYPE), {})
-    validated = TRIGGER_SCHEMA.extend(fields)(config)
+def _check_limits(config: ConfigType, validated: ConfigType) -> None:
     for field in ("gap", "tolerance", "duration"):
         if field in validated and (
             isinstance(config.get(field), bool) or not isfinite(validated[field])
@@ -77,6 +82,12 @@ async def async_validate_trigger_config(hass: HomeAssistant, config: ConfigType)
             raise vol.Invalid(f"Invalid {field}")
     if "duration" in validated and not float(validated["duration"]).is_integer():
         raise vol.Invalid("Duration must use whole seconds")
+
+
+async def async_validate_trigger_config(hass: HomeAssistant, config: ConfigType) -> ConfigType:
+    """Reject a trigger copied from another device."""
+    validated = TRIGGER_SCHEMA.extend(_temperature_fields(config))(config)
+    _check_limits(config, validated)
     if not _is_volcano(hass, validated[CONF_DEVICE_ID]):
         raise InvalidDeviceAutomationConfig("Select a Volcano device")
     return validated
@@ -89,12 +100,16 @@ async def async_attach_trigger(
     trigger_info: TriggerInfo,
 ) -> CALLBACK_TYPE:
     """Match both the device and the event, keeping event data available to templates."""
-    if config[CONF_TYPE] in _TEMPERATURE_FIELDS:
+    if fields := _temperature_fields(config):
+        # HA skips dynamic validation if the entry hasn't loaded. Apply just the
+        # temperature defaults and conversions, leaving HA's trigger metadata alone.
+        options = vol.Schema(fields, extra=vol.ALLOW_EXTRA)(config)
+        _check_limits(config, options)
         for entry in hass.config_entries.async_entries(DOMAIN):
             devices = dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id)
             if any(device.id == config[CONF_DEVICE_ID] for device in devices):
                 return attach_temperature_trigger(
-                    hass, entry.entry_id, config, action, trigger_info
+                    hass, entry.entry_id, options, action, trigger_info
                 )
         raise InvalidDeviceAutomationConfig("Select a Volcano device")
     event_config = event_trigger.TRIGGER_SCHEMA(

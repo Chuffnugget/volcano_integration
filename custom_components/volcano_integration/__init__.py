@@ -66,6 +66,13 @@ def _whole_number(minimum: int, maximum: int) -> vol.All:
     return vol.All(_number, vol.Range(min=minimum, max=maximum), round)
 
 
+def _pump_seconds(value: float | str) -> int:
+    seconds = _number(value)
+    if not seconds.is_integer() or not 1 <= seconds <= 300:
+        raise vol.Invalid("Choose a whole number of seconds from 1 to 300")
+    return int(seconds)
+
+
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 PLATFORMS = [Platform.SENSOR, Platform.BUTTON, Platform.NUMBER, Platform.SWITCH, Platform.SELECT]
 TARGET_SCHEMA = {vol.Optional("device_id"): vol.All(cv.ensure_list, [cv.string])}
@@ -100,6 +107,7 @@ SERVICE_SCHEMAS = {
         }
     ),
     "disconnect": vol.Schema(TARGET_SCHEMA),
+    "run_pump": vol.Schema({**TARGET_SCHEMA, vol.Optional("seconds", default=5): _pump_seconds}),
     "set_temperature": vol.Schema(
         {
             **TARGET_SCHEMA,
@@ -135,6 +143,7 @@ SERVICE_ENTITIES = {
     "heat_off": ((Platform.BUTTON, "heat_off_button"),),
     "pump_on": ((Platform.BUTTON, "pump_on_button"),),
     "pump_off": ((Platform.BUTTON, "pump_off_button"),),
+    "run_pump": ((Platform.BUTTON, "pump_on_button"), (Platform.BUTTON, "pump_off_button")),
     "set_temperature": ((Platform.NUMBER, "heater_temperature_setpoint"),),
     "set_led_brightness": ((Platform.NUMBER, "led_brightness_number"),),
     "set_auto_shutoff_setting": ((Platform.NUMBER, "auto_shutoff_minutes"),),
@@ -168,6 +177,12 @@ def _resolve_entry_id(hass: HomeAssistant, call: ServiceCall) -> str:
                 if hasattr(device, "config_entry_id")
                 else device.config_entries
             )
+    elif call.service not in ("heat_off", "pump_off", "stop_all"):
+        # A reload must never redirect an untargeted command to another device.
+        # Keep emergency OFF available when only one Volcano is loaded.
+        entry_ids = [entry.entry_id for entry in hass.config_entries.async_entries(DOMAIN)]
+        if len(entry_ids) != 1:
+            raise ServiceValidationError("Select a loaded Volcano device with device_id")
     matches = [key for key in managers if entry_ids is None or key in entry_ids]
     if not matches and call.service == "stop_all":
         # A registered Volcano can still have active HA workflows during reload.
@@ -177,9 +192,7 @@ def _resolve_entry_id(hass: HomeAssistant, call: ServiceCall) -> str:
             if entry_ids is None or entry.entry_id in entry_ids
         ]
     if len(matches) != 1:
-        raise ServiceValidationError(
-            "Select a loaded Volcano device; a target can only be omitted when exactly one is loaded"
-        )
+        raise ServiceValidationError("Select a loaded Volcano device with device_id")
     return matches[0]
 
 
@@ -275,6 +288,12 @@ async def _handle_service(hass: HomeAssistant, call: ServiceCall) -> None:
         return
     manager = hass.data[DOMAIN][entry_id]
     request = manager.capture_stop_request() if call.service in ("heat_off", "pump_off") else None
+    # A stop or reconnect can finish while HA is checking the caller's permissions.
+    start_revision = None
+    if call.service == "run_pump":
+        start_revision = manager.pump_revision
+    elif call.service in ("heat_on", "pump_on"):
+        start_revision = manager.start_revision(COMMANDS[call.service][0])
     await _async_check_permission(hass, call, manager, call.service)
     if call.service in DISPLAY_ACTIONS:
         await manager.standby.async_display_action(call.service)
@@ -290,9 +309,13 @@ async def _handle_service(hass: HomeAssistant, call: ServiceCall) -> None:
             await manager.wait_until_connected(timeout=call.data["timeout"])
     elif call.service == "disconnect":
         await manager.async_user_disconnect()
+    elif call.service == "run_pump":
+        await manager.async_run_pump(call.data["seconds"], revision=start_revision)
     elif call.service in COMMANDS:
         uuid, payload = COMMANDS[call.service]
-        await manager.write_gatt_command(uuid, payload, stop_request=request)
+        await manager.write_gatt_command(
+            uuid, payload, stop_request=request, start_revision=start_revision
+        )
     elif call.service == "set_temperature":
         await manager.set_heater_temperature(
             call.data["temperature"], wait=call.data["wait_until_reached"]
